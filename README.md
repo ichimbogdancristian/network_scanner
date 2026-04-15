@@ -1,51 +1,71 @@
 # Enhanced Network Scanner v2.0
 
-A comprehensive PowerShell-based network scanning tool with advanced vulnerability assessment, intelligent resource management, and detailed reporting capabilities.
+A comprehensive PowerShell-based network scanning tool with advanced vulnerability assessment, intelligent resource management, hostname resolution, network anomaly detection, and detailed reporting capabilities.
 
 ## Features
 
 ### 🔍 **Advanced Network Discovery**
-- **Multi-Method Host Discovery**: ICMP, TCP, UDP, and ARP-based discovery
-- **Intelligent Fallback**: Automatically switches methods when ICMP is blocked
-- **Auto-Detection**: Automatically detects local network ranges
-- **Flexible Range Support**: Supports CIDR notation for network ranges
+
+- **ICMP Primary Discovery**: Up to 12 retries per host with early exit on hard failures (unreachable/network unreachable)
+- **Automatic Fallback Chain**: If ICMP fails, falls back to TCP probe (10 common ports, up to 3 retries each), then UDP DNS probe as last resort
+- **ARP-Assisted Discovery**: ARP table lookup for hosts on the local subnet
+- **Auto-Detection**: Automatically detects the local network range from the active adapter
+- **Flexible Range Support**: Supports CIDR notation (e.g. `192.168.1.0/24`, `10.0.0.0/16`)
 
 ### 🚀 **High-Performance Scanning**
-- **Intelligent Threading**: Auto-calculates optimal thread count based on system resources
-- **Memory Management**: Built-in memory monitoring and garbage collection
-- **Performance Profiling**: Real-time performance metrics and optimization
-- **Resource Efficiency**: Adaptive thread management prevents system overload
+
+- **Intelligent Threading**: Auto-calculates optimal thread count based on CPU cores and available memory (5 system tiers: Minimal → Ultra)
+- **Batched Job Submission**: Active runspace jobs capped at `min(threadCount, 1000)` — prevents OOM on large ranges like `/16`
+- **Memory Monitoring**: Background timer checks process working set every 5 seconds; triggers forced GC when the configured limit is exceeded
+- **12-Retry Port Scanning**: Each port retried up to 12 times with 80 ms delay between attempts before being marked closed
+
+### 🖥️ **Hostname Resolution**
+
+- **DNS PTR Lookup**: Reverse DNS lookup via `[System.Net.Dns]::GetHostEntry()`
+- **NetBIOS Fallback**: `nbtstat -A` used when DNS returns no result
+- **Hostname Column**: Resolved name shown between IP Address and MAC Address in the HTML report and included in CSV export
+
+### 🔍 **Network Anomaly Detection**
+
+- **Multiple IPs per Device**: Detects when the same MAC address appears on multiple IP addresses (e.g. multi-homed hosts, VM migrations)
+- **Duplicate MAC per IP**: Detects when multiple MAC addresses are associated with the same IP (e.g. ARP spoofing, load balancers)
+- **Automatic Flagging**: Anomalous entries are flagged with warning strings appended to the Vulnerabilities column and tracked via `MultipleIPs` / `DuplicateMAC` fields in CSV
 
 ### 🔒 **Comprehensive Security Assessment**
-- **Vulnerability Detection**: Identifies common security issues and misconfigurations
-- **Service Fingerprinting**: Advanced banner grabbing and service identification
-- **Port Analysis**: Scans for open ports and running services
-- **Risk Assessment**: Categorizes vulnerabilities by severity levels
+
+- **Severity-Rated Findings**: CRITICAL / HIGH / MEDIUM / LOW labels derived from open port combinations
+  - CRITICAL: Redis (6379), MongoDB (27017) exposed without authentication indicators
+  - HIGH: Telnet (23), RDP (3389) exposed publicly
+  - MEDIUM: FTP cleartext (21), SMB exposure (139/445), SNMP (161), HTTP+HTTPS co-hosted, missing SFTP
+  - LOW: More than 10 open ports detected
+- **Real Banner Grabbing**: TCP connect + stream read; sends an HTTP GET probe on ports 80/8080; extracts version numbers and refines service names from banner content; skips TLS ports (443, 8443, 636, 993, 995)
+- **Expanded Port Coverage**: 55+ ports across file transfer, email, web, DNS/DHCP/NTP, Windows/SMB/RPC, remote access, databases, containers, message brokers, monitoring, VPN, NFS, and proxy categories
 
 ### 📊 **Professional Reporting**
-- **HTML Reports**: Beautiful, detailed HTML reports with charts and tables
-- **Real-time Logging**: Comprehensive logging with multiple verbosity levels
-- **Export Options**: Multiple output formats for integration with other tools
-- **Email Notifications**: Optional email alerts for scan completion and critical findings
+
+- **HTML Report**: 8-column table — Status (first), IP Address, Hostname, MAC Address, Open Ports, Services, Vulnerabilities, Response Time
+- **Live Host Filter**: "Show Live Hosts" button correctly hides dead hosts using a `data-alive` attribute on each row
+- **CSV Export**: Includes Status, IPAddress, Hostname, MACAddress, OpenPorts, Services, Vulnerabilities, Latency, MultipleIPs, DuplicateMAC; respects the active live-host filter
+- **Real-time Logging**: Timestamped log file with INFO / WARNING / ERROR / DEBUG levels
+- **Email Notifications**: Optional SMTP alerts on scan completion
 
 ### 🎛️ **User-Friendly Interface**
-- **Interactive Mode**: Guided setup with intelligent defaults
-- **Command-Line Interface**: Full scriptable automation support
-- **Progress Tracking**: Real-time scan progress and ETA calculations
-- **Flexible Configuration**: Extensive customization options
 
-
+- **Interactive Mode**: Guided setup that auto-detects network range and prompts for port scanning, service detection, and vulnerability assessment options
+- **Command-Line Interface**: Fully scriptable with all options exposed as parameters
+- **Progress Tracking**: Real-time console output with per-host status
+- **Flexible Configuration**: Timeout, thread count, memory limit, output path, and discovery method all configurable
 
 ## Core Infrastructure Map (Region 2)
 
 This region provides the foundational building blocks for the script, supporting all other modules:
 
-| Component              | Function(s)                       | Purpose                                    |
-|------------------------|------------------------------------|--------------------------------------------|
-| Logging System         | `Write-Log`, `Initialize-LoggingSystem` | Centralized logging, color/file output      |
-| Performance Monitoring | `Start-PerformanceMonitoring`, `Stop-PerformanceMonitoring` | Memory/resource monitoring, auto-GC         |
-| Error Handling         | `Invoke-ErrorHandler`              | Consistent error handling and logging       |
-| System Diagnostics     | `Test-SystemInformation`           | System info and diagnostics                 |
+| Component              | Function(s)                                                 | Purpose                                |
+| ---------------------- | ----------------------------------------------------------- | -------------------------------------- |
+| Logging System         | `Write-Log`, `Initialize-LoggingSystem`                     | Centralized logging, color/file output |
+| Performance Monitoring | `Start-PerformanceMonitoring`, `Stop-PerformanceMonitoring` | Memory/resource monitoring, auto-GC    |
+| Error Handling         | `Invoke-ErrorHandler`                                       | Consistent error handling and logging  |
+| System Diagnostics     | `Test-SystemInformation`                                    | System info and diagnostics            |
 
 All functions are reusable and robust, designed to support the main scanning engine and all other script regions.
 
@@ -67,7 +87,6 @@ gantt
     Reporting & Output       :         rep,  after vuln, 0.5m
     Cleanup                  :         clean, after rep, 0.2m
 ```
-
 
 ### Execution Logic (If-This-Then-That Diagram)
 
@@ -99,6 +118,7 @@ flowchart TD
 ```
 
 ## Phases
+
 - **Environment Setup**: Initializes logging, parameters, and diagnostics.
 - **Checkpoint Setup**: Prepares temp files for resumability.
 - **Host Discovery**: Identifies live hosts in the target range.
@@ -120,70 +140,98 @@ flowchart TD
 ## Quick Start
 
 ### Interactive Mode (Recommended for new users)
+
 ```powershell
-# Download and run with auto-detection
-.\Enhanced_Network_Scanner.ps1
+.\Enhanced_Network_Scanner.ps1 -Interactive
 ```
 
 ### Command Line Examples
+
 ```powershell
-# Basic network scan with auto-detection
+# Basic scan — ICMP first, TCP fallback, auto-calculated threads
 .\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24"
 
-# Full security assessment
-.\Enhanced_Network_Scanner.ps1 -NetworkRange "10.0.0.0/16" -EnableVulnScan -VerboseOutput
+# Full security assessment with verbose output
+.\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -EnableVulnScan -VerboseOutput
 
-# Custom port scan with specific output location
-.\Enhanced_Network_Scanner.ps1 -NetworkRange "172.16.0.0/12" -Ports @(80,443,22,21,3389) -OutputPath "C:\Scans"
+# Custom port list and output directory
+.\Enhanced_Network_Scanner.ps1 -NetworkRange "10.0.0.0/16" -Ports @(80,443,22,3389) -OutputPath "C:\Scans"
 
-# Aggressive discovery for stealth networks
+# Aggressive discovery for networks that block ICMP
 .\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.0.0/24" -Discovery "Aggressive" -EnableVulnScan
+
+# Conservative scan on a low-resource machine
+.\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -MaxThreads 50 -MemoryLimitMB 128
 ```
 
 ## Parameters
 
-| Parameter | Type | Description | Default |
-|-----------|------|-------------|---------|
-| `NetworkRange` | String | Network range in CIDR notation | Auto-detected |
-| `Ports` | Int[] | Array of ports to scan | Common ports (80,443,22,etc.) |
-| `OutputPath` | String | Output directory for reports | Current directory |
-| `MaxThreads` | Int | Maximum concurrent threads | Auto-calculated |
-| `Timeout` | Int | Network timeout in milliseconds | 2000 |
-| `Discovery` | String | Host discovery method | "Both" |
-| `EnableVulnScan` | Switch | Enable vulnerability assessment | False |
-| `VerboseOutput` | Switch | Enable detailed logging | False |
-| `Interactive` | Switch | Enable interactive mode | True |
+| Parameter        | Type   | Description                                                 | Default                      |
+| ---------------- | ------ | ----------------------------------------------------------- | ---------------------------- |
+| `NetworkRange`   | String | Network range in CIDR notation                              | Auto-detected                |
+| `Ports`          | Int[]  | Array of ports to scan                                      | 55+ common ports (see below) |
+| `OutputPath`     | String | Output directory for reports                                | Current directory            |
+| `MaxThreads`     | Int    | Maximum concurrent threads                                  | Auto-calculated              |
+| `Timeout`        | Int    | Network timeout in milliseconds                             | 2000                         |
+| `Discovery`      | String | Host discovery method (`ICMP`, `TCP`, `Both`, `Aggressive`) | `Both`                       |
+| `EnableVulnScan` | Switch | Enable vulnerability assessment                             | False                        |
+| `MemoryLimitMB`  | Int    | MB threshold before forcing garbage collection              | 1024                         |
+| `VerboseOutput`  | Switch | Enable detailed DEBUG-level logging                         | False                        |
+| `Interactive`    | Switch | Enable interactive guided setup                             | False                        |
+| `EnableEmail`    | Switch | Send email notification on completion                       | False                        |
+| `EmailTo`        | String | Recipient address for email notifications                   | —                            |
+| `SMTPServer`     | String | SMTP server hostname                                        | `smtp.gmail.com`             |
+| `SMTPUsername`   | String | SMTP authentication username                                | —                            |
+
+## Default Port List (55+ ports)
+
+| Category              | Ports                                                                                                                         |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| File Transfer         | 21 (FTP), 22 (SSH/SFTP), 69 (TFTP)                                                                                            |
+| Email                 | 25 (SMTP), 110 (POP3), 143 (IMAP), 465 (SMTPS), 587 (Submission), 993 (IMAPS), 995 (POP3S)                                    |
+| Web                   | 80 (HTTP), 443 (HTTPS), 8080, 8443, 8888, 9090                                                                                |
+| DNS / DHCP / NTP      | 53, 67, 123                                                                                                                   |
+| Windows / SMB / LDAP  | 135 (RPC), 137 (NetBIOS-NS), 139 (NetBIOS), 389 (LDAP), 445 (SMB), 636 (LDAPS)                                                |
+| Remote Access         | 23 (Telnet), 3389 (RDP), 5900/5800 (VNC), 5985/5986 (WinRM)                                                                   |
+| Databases             | 1433 (SQL Server), 1521 (Oracle), 3306 (MySQL), 5432 (PostgreSQL), 6379 (Redis), 27017 (MongoDB)                              |
+| Monitoring / Infra    | 161/162 (SNMP), 500 (IPSec), 1723 (PPTP), 2049 (NFS), 3128 (Proxy), 6443 (K8s API), 9200/9300 (Elasticsearch), 10000 (Webmin) |
+| App Servers / Brokers | 4848 (GlassFish), 7001 (WebLogic), 8161 (ActiveMQ Web), 9418 (Git), 11211 (Memcached), 15672 (RabbitMQ), 61616 (ActiveMQ)     |
+| Misc                  | 3000, 4444, 5000, 5001, 6000, 8000, 8008, 8009, 8180, 9000, 9999                                                              |
 
 ## Discovery Methods
 
-- **ICMP**: Traditional ping-based discovery (fast but often blocked)
-- **TCP**: TCP connect probes to common ports (reliable)
-- **Both**: ICMP first, fallback to TCP (recommended)
-- **Aggressive**: Multiple techniques including UDP and ARP (thorough)
+| Method             | Behavior                                                                |
+| ------------------ | ----------------------------------------------------------------------- |
+| `ICMP`             | Ping only — fast, but blocked by many firewalls                         |
+| `TCP`              | TCP connect to 10 common probe ports with up to 3 retries each          |
+| `Both` _(default)_ | ICMP first (12 retries); if no response, falls back to TCP then UDP DNS |
+| `Aggressive`       | ICMP → TCP → UDP → ARP table lookup                                     |
 
 ## Output Files
 
-The scanner generates several output files:
+| File                                      | Description                                                       |
+| ----------------------------------------- | ----------------------------------------------------------------- |
+| `NetworkScan_Report_YYYYMMDD_HHMMSS.html` | Full interactive HTML report with live-host filter and CSV export |
+| `NetworkScan_YYYYMMDD_HHMMSS.log`         | Timestamped log file (INFO/WARNING/ERROR/DEBUG)                   |
 
-- **HTML Report**: `NetworkScan_Report_YYYYMMDD_HHMMSS.html`
-- **Log File**: `NetworkScan_YYYYMMDD_HHMMSS.log`
-- **Raw Data**: Optional CSV/JSON exports
+The HTML report's built-in **Export to CSV** button exports only the currently visible rows (respects the live-host filter).
 
 ## Performance Optimization
 
 The scanner automatically optimizes performance based on:
 
-- **CPU Cores**: Scales thread count with available processors
-- **Available Memory**: Prevents memory exhaustion
-- **Network Latency**: Adapts timeouts based on response times
-- **Target Count**: Optimizes for scan size
+- **CPU Cores**: Scales thread count with available logical processors across 5 tiers (Minimal / Low / Medium / High / Ultra)
+- **Available Memory**: Prevents memory exhaustion; uses ~70% of free RAM to calculate the memory-based thread ceiling
+- **Target Count**: Applies a target-ratio scaling factor (30–60%) to avoid over-threading small scans
+- **Batching**: At most `min(threadCount, 1000)` runspace jobs are active at a time, preventing OOM on `/16`+ ranges
 
 ### Manual Tuning
+
 ```powershell
-# For high-performance systems
+# High-performance system — large range
 .\Enhanced_Network_Scanner.ps1 -NetworkRange "10.0.0.0/8" -MaxThreads 1000 -MemoryLimitMB 1024
 
-# For resource-constrained systems
+# Resource-constrained system
 .\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -MaxThreads 50 -MemoryLimitMB 128
 ```
 
@@ -217,6 +265,7 @@ The scanner automatically optimizes performance based on:
    - Use smaller network ranges for testing
 
 ### Debug Mode
+
 ```powershell
 # Enable maximum verbosity for troubleshooting
 .\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -VerboseOutput
@@ -227,6 +276,7 @@ The scanner automatically optimizes performance based on:
 We welcome contributions! Please feel free to submit issues, feature requests, or pull requests.
 
 ### Development Setup
+
 1. Fork the repository
 2. Create a feature branch
 3. Test your changes thoroughly
@@ -238,7 +288,35 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## Changelog
 
+### Version 2.1 (April 2026)
+
+- 🐛 **Bug Fixes**:
+  - Fixed `$using:` variable capture in `Register-ObjectEvent` action block (memory monitor)
+  - Fixed hardcoded `$currentThreads = 1000` — now honours the `-MaxThreads` parameter correctly
+  - Fixed `filterLiveHosts()` JavaScript checking the wrong column; now uses a `data-alive` attribute on each row
+  - Fixed `Test-LocalNetwork` byte-order error in subnet math (`[Array]::Reverse` before `ToUInt32`)
+  - Fixed `$EnableVulnScan` / `$EnableVulnerabilityAssessment` name collision inside the scan runspace
+  - Fixed `FreeMemoryMB = 0` constant being passed to thread-tier calculator; now queries CIM for real value
+  - Fixed CSS column widths — updated from 6 → 8 columns with correct `nth-child` rules
+  - Replaced deprecated `[System.Reflection.Assembly]::LoadWithPartialName` with `Add-Type -AssemblyName System.Web`
+  - Fixed all-jobs-at-once OOM risk for `/16` and larger ranges with batched runspace submission
+- ✨ **New Features**:
+  - ICMP discovery with up to 12 retries and early-exit on hard network errors
+  - TCP fallback probe (10 ports, 3 retries each) + UDP DNS last-resort fallback
+  - 12-retry port scanning per individual port
+  - Hostname resolution: DNS PTR lookup with nbtstat NetBIOS fallback
+  - Hostname column in HTML report (between IP and MAC) and in CSV export
+  - Status column moved to first position in HTML report and CSV
+  - Multiple-IP-per-device and duplicate-MAC detection with warning annotations
+  - Real vulnerability assessment with CRITICAL / HIGH / MEDIUM / LOW severity labels
+  - Real TCP banner grabbing with version extraction and service name refinement
+  - Expanded port list from 20 to 55+ ports
+  - Expanded `$Global:ServicePorts` map from 27 to 60+ service name entries
+  - CSV export now includes `Hostname`, `MultipleIPs`, and `DuplicateMAC` columns
+  - "Export to CSV" in the HTML report exports only currently visible (filtered) rows
+
 ### Version 2.0 (July 2025)
+
 - 🎉 **Major Release**: Complete rewrite with enhanced architecture
 - ✨ **New Features**: Interactive mode, auto-detection, multi-method discovery
 - 🚀 **Performance**: Intelligent threading and memory management
@@ -247,11 +325,13 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - 🛠️ **Reliability**: Robust error handling and recovery mechanisms
 
 ### Previous Versions
+
 - v1.x: Basic network scanning functionality
 
 ## Support
 
 For support, feature requests, or bug reports:
+
 - 📧 Create an issue on GitHub
 - 📖 Check the documentation and examples above
 - 🔍 Enable verbose output for detailed troubleshooting

@@ -37,7 +37,7 @@
     Enable vulnerability assessment
     
 .PARAMETER MemoryLimitMB
-    Memory limit in MB before triggering garbage collection (default: 200)
+    Memory limit in MB before triggering garbage collection (default: 1024)
     
 .PARAMETER VerboseOutput
     Enable verbose output
@@ -106,14 +106,35 @@
 param(
     [Parameter(Mandatory = $false, HelpMessage = "Network range to scan (e.g., '192.168.1.0/24')")]
     [ValidateScript({ 
-        if ([string]::IsNullOrEmpty($_)) { return $true }
-        return $_ -match '^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$'
-    })]
+            if ([string]::IsNullOrEmpty($_)) { return $true }
+            return $_ -match '^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$'
+        })]
     [string]$NetworkRange,
     
     [Parameter(HelpMessage = "Array of ports to scan")]
     [ValidateRange(1, 65535)]
-    [int[]]$Ports = @(21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445, 993, 995, 1433, 3306, 3389, 5432, 5900, 8080),
+    [int[]]$Ports = @(
+        # --- File Transfer ---
+        21, 22, 69,
+        # --- Email ---
+        25, 110, 143, 465, 587, 993, 995,
+        # --- Web ---
+        80, 443, 8080, 8443, 8888, 9090,
+        # --- DNS / DHCP / NTP ---
+        53, 67, 123,
+        # --- Windows / SMB / RPC ---
+        135, 137, 139, 389, 445, 636,
+        # --- Remote access ---
+        23, 3389, 5900, 5800, 5985, 5986,
+        # --- Databases ---
+        1433, 1521, 3306, 5432, 6379, 27017,
+        # --- Other services ---
+        161, 162, 500, 1723, 2049, 3000, 3128,
+        4444, 4848, 5000, 5001, 6000, 6443,
+        7001, 8000, 8008, 8009, 8161, 8180,
+        9000, 9200, 9300, 9418, 9999, 10000,
+        11211, 15672, 61616
+    ),
     
     [Parameter(HelpMessage = "Output directory path")]
     [ValidateScript({ Test-Path -Path $_ -IsValid })]
@@ -148,8 +169,8 @@ param(
     [switch]$EnableVulnScan,
     
     [Parameter(HelpMessage = "Memory limit in MB before triggering garbage collection")]
-    [ValidateRange(50, 2048)]
-    [int]$MemoryLimitMB = 200,
+    [ValidateRange(50, 4096)]
+    [int]$MemoryLimitMB = 1024,
     
     [Parameter(HelpMessage = "Enable verbose output")]
     [switch]$VerboseOutput,
@@ -159,7 +180,7 @@ param(
 )
 
 # Load required assemblies for HTML encoding
-[System.Reflection.Assembly]::LoadWithPartialName("System.Web") | Out-Null
+Add-Type -AssemblyName System.Web
 
 # Script-level variables for interactive mode
 $script:NetworkRange = if ([string]::IsNullOrWhiteSpace($NetworkRange)) { $null } else { $NetworkRange }
@@ -169,50 +190,88 @@ $script:EnableVulnScan = $EnableVulnScan
 
 # Global script variables
 $Global:ScriptConfig = @{
-    StartTime               = Get-Date
-    LogFile                = Join-Path $OutputPath "NetworkScan_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
-    ReportFile             = Join-Path $OutputPath "NetworkScan_Report_$(Get-Date -Format 'yyyyMMdd_HHmmss').html"
-    TotalHosts             = 0
-    ScannedHosts           = 0
-    LiveHosts              = 0
-    TotalOpenPorts         = 0
-    VulnerabilitiesFound   = 0
-    ProcessId              = $PID
+    StartTime                 = Get-Date
+    LogFile                   = Join-Path $OutputPath "NetworkScan_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+    ReportFile                = Join-Path $OutputPath "NetworkScan_Report_$(Get-Date -Format 'yyyyMMdd_HHmmss').html"
+    TotalHosts                = 0
+    ScannedHosts              = 0
+    LiveHosts                 = 0
+    TotalOpenPorts            = 0
+    VulnerabilitiesFound      = 0
+    ProcessId                 = $PID
     EnablePerformanceCounters = $true
-    MemoryMonitor          = $null
-    MemoryTimer            = $null
-    PerformanceProfiler    = $null
+    MemoryMonitor             = $null
+    MemoryTimer               = $null
+    PerformanceProfiler       = $null
 }
 
-# Common service ports mapping
+# Common service ports mapping (expanded)
 $Global:ServicePorts = @{
     21    = "FTP"
     22    = "SSH"
     23    = "Telnet"
     25    = "SMTP"
     53    = "DNS"
+    67    = "DHCP"
+    69    = "TFTP"
     80    = "HTTP"
     110   = "POP3"
+    123   = "NTP"
     135   = "RPC"
+    137   = "NetBIOS-NS"
     139   = "NetBIOS"
     143   = "IMAP"
+    161   = "SNMP"
+    162   = "SNMP-Trap"
+    389   = "LDAP"
     443   = "HTTPS"
     445   = "SMB"
+    465   = "SMTPS"
+    500   = "IKE/IPSec"
+    587   = "SMTP-Submission"
+    636   = "LDAPS"
     993   = "IMAPS"
     995   = "POP3S"
     1433  = "SQL Server"
-    1521  = "Oracle"
+    1521  = "Oracle DB"
+    1723  = "PPTP VPN"
+    2049  = "NFS"
+    3000  = "HTTP-Dev"
+    3128  = "Squid Proxy"
     3306  = "MySQL"
     3389  = "RDP"
+    4444  = "Metasploit"
+    4848  = "GlassFish Admin"
+    5000  = "HTTP-Alt"
+    5001  = "HTTPS-Alt"
     5432  = "PostgreSQL"
+    5800  = "VNC-Web"
     5900  = "VNC"
+    5985  = "WinRM HTTP"
+    5986  = "WinRM HTTPS"
+    6000  = "X11"
     6379  = "Redis"
-    8080  = "HTTP-Alt"
+    6443  = "Kubernetes API"
+    7001  = "WebLogic"
+    8000  = "HTTP-Alt2"
+    8008  = "HTTP-Alt3"
+    8009  = "AJP"
+    8080  = "HTTP-Proxy"
+    8161  = "ActiveMQ Web"
+    8180  = "HTTP-Alt4"
     8443  = "HTTPS-Alt"
+    8888  = "Jupyter/HTTP"
+    9000  = "PHP-FPM/SonarQube"
+    9090  = "Prometheus/Cockpit"
+    9200  = "Elasticsearch"
+    9300  = "Elasticsearch Transport"
+    9418  = "Git"
+    9999  = "HTTP-Alt5"
+    10000 = "Webmin"
+    11211 = "Memcached"
+    15672 = "RabbitMQ Management"
     27017 = "MongoDB"
-    161   = "SNMP"
-    389   = "LDAP"
-    636   = "LDAPS"
+    61616 = "ActiveMQ"
 }
 
 # Host discovery methods
@@ -387,30 +446,35 @@ function Start-PerformanceMonitoring {
         $timer.Interval = 5000  # 5 seconds
         $timer.AutoReset = $true
         
+        # Capture PID into a local variable before registering the event
+        # ($using: is NOT valid in Register-ObjectEvent action blocks)
+        $capturedPID = $Global:ScriptConfig.ProcessId
+
         # Register the event handler
-        $Global:ScriptConfig.MemoryMonitor = Register-ObjectEvent -InputObject $timer -EventName Elapsed -Action {
+        $Global:ScriptConfig.MemoryMonitor = Register-ObjectEvent -InputObject $timer -EventName Elapsed -MessageData @{ PID = $capturedPID; Limit = $MemoryLimitMB } -Action {
             try {
-                $process = Get-Process -Id $using:Global:ScriptConfig.ProcessId -ErrorAction SilentlyContinue
+                $data = $Event.MessageData
+                $process = Get-Process -Id $data.PID -ErrorAction SilentlyContinue
                 if ($process) {
                     $memoryUsageMB = [math]::Round($process.WorkingSet64 / 1MB, 2)
-                    $memoryLimit = $Event.MessageData
-                    
+                    $memoryLimit = $data.Limit
+
                     if ($memoryUsageMB -gt $memoryLimit) {
                         Write-Warning "Memory usage (${memoryUsageMB}MB) exceeds limit (${memoryLimit}MB)"
-                        
+
                         # Trigger garbage collection
                         [System.GC]::Collect()
                         [System.GC]::WaitForPendingFinalizers()
                         [System.GC]::Collect()
-                        
-                        Write-Log "Forced garbage collection due to high memory usage: ${memoryUsageMB}MB" -Level ([LogLevel]::WARNING)
+
+                        Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [WARNING] Forced garbage collection due to high memory usage: ${memoryUsageMB}MB"
                     }
                 }
             }
             catch {
-                Write-Log "Memory monitoring error: $($_.Exception.Message)" -Level ([LogLevel]::ERROR)
+                Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [ERROR] Memory monitoring error: $($_.Exception.Message)"
             }
-        } -MessageData $MemoryLimitMB
+        }
         
         # Store the timer reference
         $Global:ScriptConfig.MemoryTimer = $timer
@@ -592,7 +656,7 @@ function Get-LocalNetworkRange {
             try {
                 # Get IP configuration for this adapter
                 $ipConfig = Get-NetIPAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | 
-                           Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" }
+                Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" }
                 
                 if ($ipConfig) {
                     foreach ($config in $ipConfig) {
@@ -1357,12 +1421,16 @@ function Test-LocalNetwork {
             $network = [System.Net.IPAddress]::Parse($localIP.IPAddress).GetAddressBytes()
             $target = [System.Net.IPAddress]::Parse($IPAddress).GetAddressBytes()
             $prefixLength = $localIP.PrefixLength
-            
+
+            # Reverse bytes for correct little-endian ToUInt32 interpretation
+            [Array]::Reverse($network)
+            [Array]::Reverse($target)
+
             # Simple subnet check
             $networkMask = [uint32]((0xFFFFFFFF) -shl (32 - $prefixLength))
             $networkAddr = [System.BitConverter]::ToUInt32($network, 0) -band $networkMask
             $targetAddr = [System.BitConverter]::ToUInt32($target, 0) -band $networkMask
-            
+
             if ($networkAddr -eq $targetAddr) {
                 return $true
             }
@@ -1393,12 +1461,12 @@ function Get-ServiceInfo {
     )
     
     $serviceInfo = @{
-        Port      = $Port
-        Service   = if ($Global:ServicePorts.ContainsKey($Port)) { $Global:ServicePorts[$Port] } else { "Unknown" }
-        Version   = "Unknown"
-        Banner    = ""
-        IsSecure  = $false
-        IsOpen    = $false
+        Port     = $Port
+        Service  = if ($Global:ServicePorts.ContainsKey($Port)) { $Global:ServicePorts[$Port] } else { "Unknown" }
+        Version  = "Unknown"
+        Banner   = ""
+        IsSecure = $false
+        IsOpen   = $false
     }
     
     $tcpClient = $null
@@ -1448,13 +1516,13 @@ function Get-ServiceInfo {
                         
                         # Update service name based on banner
                         switch -Regex ($banner) {
-                            "nginx"         { $serviceInfo.Service = "nginx" }
-                            "Apache"        { $serviceInfo.Service = "Apache" }
+                            "nginx" { $serviceInfo.Service = "nginx" }
+                            "Apache" { $serviceInfo.Service = "Apache" }
                             "Microsoft-IIS" { $serviceInfo.Service = "IIS" }
-                            "OpenSSH"       { $serviceInfo.Service = "OpenSSH" }
-                            "vsftpd"        { $serviceInfo.Service = "vsftpd" }
-                            "Postfix"       { $serviceInfo.Service = "Postfix" }
-                            "Microsoft"     { $serviceInfo.Service = "Microsoft" }
+                            "OpenSSH" { $serviceInfo.Service = "OpenSSH" }
+                            "vsftpd" { $serviceInfo.Service = "vsftpd" }
+                            "Postfix" { $serviceInfo.Service = "Postfix" }
+                            "Microsoft" { $serviceInfo.Service = "Microsoft" }
                         }
                     }
                     
@@ -1499,12 +1567,12 @@ function Invoke-PortScan {
     )
     
     $scanResult = @{
-        IPAddress    = $IPAddress
-        OpenPorts    = @()
-        Services     = @()
-        TotalPorts   = $PortList.Count
-        ScanTime     = 0
-        Errors       = @()
+        IPAddress  = $IPAddress
+        OpenPorts  = @()
+        Services   = @()
+        TotalPorts = $PortList.Count
+        ScanTime   = 0
+        Errors     = @()
     }
     
     try {
@@ -1557,16 +1625,16 @@ function Invoke-ComprehensiveHostScan {
     )
     
     $hostResult = @{
-        IPAddress       = $IPAddress
-        IsAlive         = $false
-        ResponseTime    = 0
-        OpenPorts       = @()
-        Services        = @()
-        Vulnerabilities = @()
-        ScanTime        = 0
-        Errors          = @()
-        Status          = [HostStatus]::Unknown
-        DiscoveryMethod = $DiscoveryMethod
+        IPAddress        = $IPAddress
+        IsAlive          = $false
+        ResponseTime     = 0
+        OpenPorts        = @()
+        Services         = @()
+        Vulnerabilities  = @()
+        ScanTime         = 0
+        Errors           = @()
+        Status           = [HostStatus]::Unknown
+        DiscoveryMethod  = $DiscoveryMethod
         DiscoveryDetails = @()
     }
     
@@ -1632,7 +1700,8 @@ function Invoke-ComprehensiveHostScan {
         
         $scanSummary = if ($hostResult.IsAlive) {
             "Alive: YES, Ports: $($hostResult.OpenPorts.Count), Vulnerabilities: $($hostResult.Vulnerabilities.Count)"
-        } else {
+        }
+        else {
             "Alive: NO (Status: $($hostResult.Status))"
         }
         
@@ -1887,11 +1956,11 @@ function Get-OptimalThreadCount {
         # Network I/O bound operations can handle more threads than CPU bound tasks
         # Use logarithmic scaling to prevent excessive thread creation on very high-core systems
         $coreMultiplier = if ($logicalProcessors -le 2) { 4 }      # 2-core: conservative
-                         elseif ($logicalProcessors -le 4) { 6 }   # 4-core: moderate
-                         elseif ($logicalProcessors -le 8) { 8 }   # 8-core: aggressive
-                         elseif ($logicalProcessors -le 16) { 10 } # 16-core: very aggressive
-                         elseif ($logicalProcessors -le 32) { 12 } # 32-core: maximum aggressive
-                         else { 15 }                               # 32+ core: ultra aggressive
+        elseif ($logicalProcessors -le 4) { 6 }   # 4-core: moderate
+        elseif ($logicalProcessors -le 8) { 8 }   # 8-core: aggressive
+        elseif ($logicalProcessors -le 16) { 10 } # 16-core: very aggressive
+        elseif ($logicalProcessors -le 32) { 12 } # 32-core: maximum aggressive
+        else { 15 }                               # 32+ core: ultra aggressive
         
         $cpuBasedThreads = $logicalProcessors * $coreMultiplier
         
@@ -1903,9 +1972,9 @@ function Get-OptimalThreadCount {
         # 3. Target-based calculation - Adaptive scaling based on scan size
         # Ensure we don't create more threads than targets, but scale appropriately
         $targetRatio = if ($TotalTargets -le 50) { 0.5 }      # Small scans: 50% thread-to-target ratio
-                      elseif ($TotalTargets -le 200) { 0.6 }  # Medium scans: 60% ratio
-                      elseif ($TotalTargets -le 1000) { 0.4 } # Large scans: 40% ratio (more efficient batching)
-                      else { 0.3 }                            # Massive scans: 30% ratio (maximum efficiency)
+        elseif ($TotalTargets -le 200) { 0.6 }  # Medium scans: 60% ratio
+        elseif ($TotalTargets -le 1000) { 0.4 } # Large scans: 40% ratio (more efficient batching)
+        else { 0.3 }                            # Massive scans: 30% ratio (maximum efficiency)
         
         $targetBasedThreads = [math]::Min($TotalTargets, [math]::Floor($TotalTargets * $targetRatio))
         
@@ -1914,12 +1983,12 @@ function Get-OptimalThreadCount {
         $systemTier = Get-SystemPerformanceTier -LogicalProcessors $logicalProcessors -FreeMemoryMB $freeMemoryMB
         
         switch ($systemTier) {
-            "Ultra"    { $maxThreadLimit = [math]::Min(2000, $logicalProcessors * 20) }  # No hardcoded limits
-            "High"     { $maxThreadLimit = [math]::Min(1500, $logicalProcessors * 15) }  # Scale with actual cores
-            "Medium"   { $maxThreadLimit = [math]::Min(1000, $logicalProcessors * 12) }  # Proportional scaling
-            "Low"      { $maxThreadLimit = [math]::Min(500, $logicalProcessors * 8) }    # Conservative scaling
-            "Minimal"  { $maxThreadLimit = [math]::Min(200, $logicalProcessors * 4) }    # Very conservative
-            default    { $maxThreadLimit = [math]::Min(300, $logicalProcessors * 6) }    # Safe fallback
+            "Ultra" { $maxThreadLimit = [math]::Min(2000, $logicalProcessors * 20) }  # No hardcoded limits
+            "High" { $maxThreadLimit = [math]::Min(1500, $logicalProcessors * 15) }  # Scale with actual cores
+            "Medium" { $maxThreadLimit = [math]::Min(1000, $logicalProcessors * 12) }  # Proportional scaling
+            "Low" { $maxThreadLimit = [math]::Min(500, $logicalProcessors * 8) }    # Conservative scaling
+            "Minimal" { $maxThreadLimit = [math]::Min(200, $logicalProcessors * 4) }    # Very conservative
+            default { $maxThreadLimit = [math]::Min(300, $logicalProcessors * 6) }    # Safe fallback
         }
         
         # INTELLIGENT ADAPTIVE CALCULATION - No hardcoded system assumptions
@@ -1930,12 +1999,12 @@ function Get-OptimalThreadCount {
         
         # Apply system tier optimization
         $tierMultiplier = switch ($systemTier) {
-            "Ultra"   { 1.5 }  # Boost maximum performance systems
-            "High"    { 1.3 }  # Moderate boost
-            "Medium"  { 1.1 }  # Slight boost
-            "Low"     { 0.9 }  # Slight reduction for stability
+            "Ultra" { 1.5 }  # Boost maximum performance systems
+            "High" { 1.3 }  # Moderate boost
+            "Medium" { 1.1 }  # Slight boost
+            "Low" { 0.9 }  # Slight reduction for stability
             "Minimal" { 0.7 }  # Conservative reduction
-            default   { 1.0 }  # No change
+            default { 1.0 }  # No change
         }
         
         $optimalThreads = [math]::Floor($baseThreads * $tierMultiplier)
@@ -2028,18 +2097,19 @@ function Get-AdaptiveThreadCount {
         # Dynamically determine maximum allowed threads based on current system state
         $systemTier = Get-SystemPerformanceTier -LogicalProcessors ([int]$env:NUMBER_OF_PROCESSORS) -FreeMemoryMB $currentFreeMemoryMB
         $dynamicMaxThreads = switch ($systemTier) {
-            "Ultra"   { [math]::Min(5000, ([int]$env:NUMBER_OF_PROCESSORS) * 25) }
-            "High"    { [math]::Min(3000, ([int]$env:NUMBER_OF_PROCESSORS) * 20) }
-            "Medium"  { [math]::Min(2000, ([int]$env:NUMBER_OF_PROCESSORS) * 15) }
-            "Low"     { [math]::Min(1000, ([int]$env:NUMBER_OF_PROCESSORS) * 10) }
+            "Ultra" { [math]::Min(5000, ([int]$env:NUMBER_OF_PROCESSORS) * 25) }
+            "High" { [math]::Min(3000, ([int]$env:NUMBER_OF_PROCESSORS) * 20) }
+            "Medium" { [math]::Min(2000, ([int]$env:NUMBER_OF_PROCESSORS) * 15) }
+            "Low" { [math]::Min(1000, ([int]$env:NUMBER_OF_PROCESSORS) * 10) }
             "Minimal" { [math]::Min(500, ([int]$env:NUMBER_OF_PROCESSORS) * 5) }
-            default   { 1000 }
+            default { 1000 }
         }
         
         # Use the more restrictive of user-specified max or dynamic calculation
         $effectiveMaxThreads = if ($MaxAllowedThreads -gt 0) { 
             [math]::Min($MaxAllowedThreads, $dynamicMaxThreads) 
-        } else { 
+        }
+        else { 
             $dynamicMaxThreads 
         }
         
@@ -2170,18 +2240,19 @@ function Get-RealTimeThreadAdjustment {
         # Dynamically determine maximum allowed threads based on current system state
         $systemTier = Get-SystemPerformanceTier -LogicalProcessors ([int]$env:NUMBER_OF_PROCESSORS) -FreeMemoryMB $currentFreeMemoryMB
         $dynamicMaxThreads = switch ($systemTier) {
-            "Ultra"   { [math]::Min(5000, ([int]$env:NUMBER_OF_PROCESSORS) * 25) }
-            "High"    { [math]::Min(3000, ([int]$env:NUMBER_OF_PROCESSORS) * 20) }
-            "Medium"  { [math]::Min(2000, ([int]$env:NUMBER_OF_PROCESSORS) * 15) }
-            "Low"     { [math]::Min(1000, ([int]$env:NUMBER_OF_PROCESSORS) * 10) }
+            "Ultra" { [math]::Min(5000, ([int]$env:NUMBER_OF_PROCESSORS) * 25) }
+            "High" { [math]::Min(3000, ([int]$env:NUMBER_OF_PROCESSORS) * 20) }
+            "Medium" { [math]::Min(2000, ([int]$env:NUMBER_OF_PROCESSORS) * 15) }
+            "Low" { [math]::Min(1000, ([int]$env:NUMBER_OF_PROCESSORS) * 10) }
             "Minimal" { [math]::Min(500, ([int]$env:NUMBER_OF_PROCESSORS) * 5) }
-            default   { 1000 }
+            default { 1000 }
         }
         
         # Use the more restrictive of user-specified max or dynamic calculation
         $effectiveMaxThreads = if ($MaxAllowedThreads -gt 0) { 
             [math]::Min($MaxAllowedThreads, $dynamicMaxThreads) 
-        } else { 
+        }
+        else { 
             $dynamicMaxThreads 
         }
         
@@ -2477,310 +2548,502 @@ function Start-AdaptiveNetworkScan {
     )
     
     $allResults = @()
-    $currentThreads = 1000  # Start with 1000 threads regardless of input
+    $currentThreads = [math]::Max(1, $InitialThreadCount)   # Use the caller-supplied optimized thread count
     $scanStartTime = Get-Date
     $initialWaitCompleted = $false
-    
+
     try {
         Write-Log "Starting adaptive network scan with initial thread count: $currentThreads" -Level ([LogLevel]::INFO)
         Write-Log "Scan parameters: $($HostList.Count) hosts, $($PortList.Count) ports, discovery method: $DiscoveryMethod" -Level ([LogLevel]::INFO)
-        
+
         # Initialize script-level variables for resource monitoring
         $script:resourceMonitoringActive = $true
         $script:currentScanThreads = $currentThreads
         $script:initialWaitCompleted = $false
-        
+
         # Start resource monitoring with new logic
         Start-ResourceMonitor -IntervalSeconds 20 -InitialWaitSeconds 30 -OnThreadAdjustment {
             param($NewThreadCount, $OldThreadCount, $Reason)
             Write-Log "Resource monitor adjusted thread count: $OldThreadCount -> $NewThreadCount ($Reason)" -Level ([LogLevel]::INFO)
             $script:currentScanThreads = $NewThreadCount
         }
-        
-        # Create single runspace pool for all hosts (no batching)
-        Write-Log "Processing all $($HostList.Count) hosts simultaneously with dynamic thread management" -Level ([LogLevel]::INFO)
+
+        # Process hosts in batches to avoid creating tens-of-thousands of runspace objects simultaneously
+        # (Submitting all jobs at once for a /16 would exhaust memory before a single result returns)
+        $batchSize = [math]::Min($currentThreads, 1000)
+        Write-Log "Processing $($HostList.Count) hosts in batches of $batchSize" -Level ([LogLevel]::INFO)
         
         # Note: PowerShell runspace pools cannot be dynamically resized after creation.
-        # The dynamic thread management works by tracking the $script:currentScanThreads variable
-        # which represents the logical thread limit, while the actual runspace pool uses the initial thread count.
-        # This provides resource monitoring and logging without the complexity of recreating pools mid-scan.
-        
+        # The dynamic thread management works by tracking $script:currentScanThreads for logging purposes.
+
         # Create runspace pool with initial thread count
         $runspacePool = [runspacefactory]::CreateRunspacePool(1, $currentThreads)
         $runspacePool.Open()
-        
-        # Define the script block for scanning with self-contained functions
+
+        # -------------------------------------------------------------------------
+        # Per-host scan scriptblock (self-contained — no external function deps)
+        # Implements:
+        #   - ICMP primary discovery with up to 12 retries
+        #   - TCP fallback (common ports) with up to 12 retries
+        #   - UDP fallback (DNS/SNMP/NTP)
+        #   - Hostname resolution (DNS + NetBIOS)
+        #   - MAC address retrieval
+        #   - Port scanning with up to 12 retries per port
+        #   - Banner grabbing for common services
+        #   - Structured vulnerability assessment
+        #   - Detection of multiple MACs on the same IP (ARP anomaly)
+        # -------------------------------------------------------------------------
         $scriptBlock = {
-            param($IPAddress, $PortList, $TimeoutMs, $DiscoveryMethod, $ServicePorts, $EnablePortScanning, $EnableServiceDetection, $EnableVulnerabilityAssessment)
-            
-            # Simple host connectivity test with response time capture
-            function Test-SimpleConnectivity {
+            param(
+                $IPAddress,
+                $PortList,
+                $TimeoutMs,
+                $DiscoveryMethod,
+                $ServicePorts,
+                $EnablePortScanning,
+                $EnableServiceDetection,
+                $EnableVulnerabilityAssessment,
+                $MaxRetries           # 12
+            )
+
+            # --- ICMP ping with retry ---
+            function Test-ICMPWithRetry {
+                param($IP, $Timeout, $Retries)
+                for ($attempt = 1; $attempt -le $Retries; $attempt++) {
+                    $ping = $null
+                    try {
+                        $ping = New-Object System.Net.NetworkInformation.Ping
+                        $reply = $ping.Send($IP, $Timeout)
+                        if ($reply.Status -eq "Success") {
+                            return @{ IsAlive = $true; ResponseTime = $reply.RoundtripTime; Method = "ICMP" }
+                        }
+                        # Stop retrying on hard unreachable replies
+                        if ($reply.Status -in @("DestinationNetworkUnreachable", "DestinationHostUnreachable")) { break }
+                    }
+                    catch { }
+                    finally { if ($ping) { $ping.Dispose() } }
+                    if ($attempt -lt $Retries) { Start-Sleep -Milliseconds 150 }
+                }
+                return @{ IsAlive = $false; ResponseTime = 0; Method = "ICMP" }
+            }
+
+            # --- TCP probe to a list of ports (returns first open) ---
+            function Test-TCPProbe {
+                param($IP, $Timeout, $Retries, [int[]]$ProbePorts)
+                foreach ($port in $ProbePorts) {
+                    for ($attempt = 1; $attempt -le $Retries; $attempt++) {
+                        $tcp = $null
+                        try {
+                            $tcp = New-Object System.Net.Sockets.TcpClient
+                            $conn = $tcp.BeginConnect($IP, $port, $null, $null)
+                            $wait = $conn.AsyncWaitHandle.WaitOne($Timeout, $false)
+                            if ($wait) {
+                                $tcp.EndConnect($conn)
+                                return @{ IsAlive = $true; ResponseTime = 0; Method = "TCP:$port" }
+                            }
+                        }
+                        catch { }
+                        finally { if ($tcp) { try { $tcp.Close(); $tcp.Dispose() } catch {} } }
+                        if ($attempt -lt $Retries) { Start-Sleep -Milliseconds 100 }
+                    }
+                }
+                return @{ IsAlive = $false; ResponseTime = 0; Method = "TCP" }
+            }
+
+            # --- UDP probe (DNS query to port 53) ---
+            function Test-UDPProbe {
                 param($IP, $Timeout)
-                
                 try {
-                    $ping = New-Object System.Net.NetworkInformation.Ping
-                    $reply = $ping.Send($IP, $Timeout)
-                    $ping.Dispose()
-                    
-                    if ($reply.Status -eq "Success") {
-                        return @{
-                            IsAlive = $true
-                            ResponseTime = $reply.RoundtripTime
-                        }
-                    }
-                    else {
-                        return @{
-                            IsAlive = $false
-                            ResponseTime = 0
-                        }
-                    }
+                    $udp = New-Object System.Net.Sockets.UdpClient
+                    $udp.Client.ReceiveTimeout = $Timeout
+                    # Minimal DNS query for 'example.com'
+                    $dnsQuery = [byte[]]@(0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
+                        0x00, 0x00, 0x01, 0x00, 0x01)
+                    $udp.Send($dnsQuery, $dnsQuery.Length, $IP, 53) | Out-Null
+                    $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+                    $resp = $udp.Receive([ref]$ep)
+                    if ($resp -and $resp.Length -gt 0) { return @{ IsAlive = $true; ResponseTime = 0; Method = "UDP:53" } }
                 }
-                catch {
-                    return @{
-                        IsAlive = $false
-                        ResponseTime = 0
-                    }
-                }
+                catch { }
+                finally { if ($udp) { try { $udp.Close() } catch {} } }
+                return @{ IsAlive = $false; ResponseTime = 0; Method = "UDP" }
             }
-            
-            # Simple port scan
-            function Test-PortOpen {
+
+            # --- ARP table lookup ---
+            function Get-MACFromARP {
+                param($IP)
+                try {
+                    $arpLines = arp -a 2>$null | Select-String -Pattern ([regex]::Escape($IP))
+                    foreach ($line in $arpLines) {
+                        if ($line -match '([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}') {
+                            return $matches[0].Replace('-', ':').ToUpper()
+                        }
+                    }
+                }
+                catch { }
+                return $null
+            }
+
+            # --- Hostname resolution: DNS first, then NetBIOS fallback ---
+            function Resolve-HostName {
+                param($IP)
+                # 1. DNS PTR lookup
+                try {
+                    $entry = [System.Net.Dns]::GetHostEntry($IP)
+                    if ($entry -and $entry.HostName -and $entry.HostName -ne $IP) {
+                        return $entry.HostName
+                    }
+                }
+                catch { }
+                # 2. NetBIOS name lookup via nbtstat
+                try {
+                    $nbt = nbtstat -A $IP 2>$null
+                    if ($nbt) {
+                        $nameLine = $nbt | Select-String -Pattern '<00>\s+UNIQUE' | Select-Object -First 1
+                        if ($nameLine) {
+                            $parts = ($nameLine -split '\s+') | Where-Object { $_ -ne '' }
+                            if ($parts.Count -gt 0) { return $parts[0].Trim() }
+                        }
+                    }
+                }
+                catch { }
+                return $null
+            }
+
+            # --- Open port test with retry ---
+            function Test-PortWithRetry {
+                param($IP, $Port, $Timeout, $Retries)
+                for ($attempt = 1; $attempt -le $Retries; $attempt++) {
+                    $tcp = $null
+                    try {
+                        $tcp = New-Object System.Net.Sockets.TcpClient
+                        $conn = $tcp.BeginConnect($IP, $Port, $null, $null)
+                        $wait = $conn.AsyncWaitHandle.WaitOne($Timeout, $false)
+                        if ($wait) {
+                            $tcp.EndConnect($conn)
+                            return $true
+                        }
+                    }
+                    catch { }
+                    finally { if ($tcp) { try { $tcp.Close(); $tcp.Dispose() } catch {} } }
+                    if ($attempt -lt $Retries) { Start-Sleep -Milliseconds 80 }
+                }
+                return $false
+            }
+
+            # --- Banner grab for a known-open port ---
+            function Get-Banner {
                 param($IP, $Port, $Timeout)
-                
+                $tcp = $null
                 try {
-                    $tcpClient = New-Object System.Net.Sockets.TcpClient
-                    $connection = $tcpClient.BeginConnect($IP, $Port, $null, $null)
-                    $wait = $connection.AsyncWaitHandle.WaitOne($Timeout, $false)
-                    
-                    if ($wait) {
-                        $tcpClient.EndConnect($connection)
-                        $tcpClient.Close()
-                        return $true
+                    $tcp = New-Object System.Net.Sockets.TcpClient
+                    $conn = $tcp.BeginConnect($IP, $Port, $null, $null)
+                    $wait = $conn.AsyncWaitHandle.WaitOne($Timeout, $false)
+                    if (-not $wait) { return $null }
+                    $tcp.EndConnect($conn)
+                    $stream = $tcp.GetStream()
+                    $stream.ReadTimeout = [math]::Min($Timeout, 1500)
+
+                    # Send appropriate probe
+                    switch ($Port) {
+                        80 { $probe = "GET / HTTP/1.0`r`nHost: $IP`r`n`r`n"; $bytes = [System.Text.Encoding]::ASCII.GetBytes($probe); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
+                        8080 { $probe = "GET / HTTP/1.0`r`nHost: $IP`r`n`r`n"; $bytes = [System.Text.Encoding]::ASCII.GetBytes($probe); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
+                        8443 { }  # Just read
+                        443 { }  # TLS — skip banner read
+                        default { }  # Just read what the server sends
                     }
-                    else {
-                        $tcpClient.Close()
-                        return $false
+
+                    $buf = New-Object byte[] 1024
+                    $read = $stream.Read($buf, 0, 1024)
+                    if ($read -gt 0) {
+                        $raw = [System.Text.Encoding]::ASCII.GetString($buf, 0, $read)
+                        return $raw.Substring(0, [math]::Min(200, $raw.Length)).Trim()
                     }
                 }
-                catch {
-                    return $false
-                }
-                finally {
-                    if ($tcpClient) { $tcpClient.Dispose() }
-                }
+                catch { }
+                finally { if ($tcp) { try { $tcp.Close(); $tcp.Dispose() } catch {} } }
+                return $null
             }
-            
+
+            # --- Vulnerability checks (mirrors the full Test-HostVulnerabilities logic) ---
+            function Get-Vulnerabilities {
+                param($OpenPorts, $Services)
+                $vulns = [System.Collections.Generic.List[string]]::new()
+                foreach ($svc in $Services) {
+                    switch -Regex ($svc.Service) {
+                        'Telnet' { $vulns.Add("HIGH: Telnet (port $($svc.Port)) — clear-text credentials") }
+                        'FTP' { if ($svc.Banner -notmatch 'FTPS|SFTP') { $vulns.Add("MEDIUM: FTP (port $($svc.Port)) — clear-text credentials; use FTPS/SFTP") } }
+                        'SMB' { $vulns.Add("MEDIUM: SMB (port $($svc.Port)) — restrict to trusted networks") }
+                        'RDP' { $vulns.Add("HIGH: RDP (port $($svc.Port)) — brute-force target; use VPN + NLA") }
+                        'SNMP' { $vulns.Add("MEDIUM: SNMP (port $($svc.Port)) — use SNMPv3; restrict community strings") }
+                        'HTTP$' { if (443 -in $OpenPorts) { $vulns.Add("MEDIUM: HTTP+HTTPS co-hosted (port $($svc.Port)) — risk of downgrade; enforce HSTS") } }
+                    }
+                }
+                if ($OpenPorts.Count -gt 10) { $vulns.Add("LOW: $($OpenPorts.Count) open ports — reduced attack surface recommended") }
+                if (21 -in $OpenPorts -and 22 -notin $OpenPorts) { $vulns.Add("MEDIUM: FTP present but no SSH — add SFTP") }
+                if (23 -in $OpenPorts) { $vulns.Add("HIGH: Telnet port 23 open — decommission immediately") }
+                if (6379 -in $OpenPorts) { $vulns.Add("CRITICAL: Redis (port 6379) exposed — requires authentication") }
+                if (27017 -in $OpenPorts) { $vulns.Add("CRITICAL: MongoDB (port 27017) exposed — requires authentication") }
+                return $vulns.ToArray()
+            }
+
+            # ==================================================================
+            # MAIN HOST SCAN LOGIC
+            # ==================================================================
             try {
                 $result = @{
-                    IPAddress = $IPAddress
-                    MACAddress = $null
-                    IsAlive = $false
-                    ResponseTime = 0
-                    OpenPorts = @()
-                    Services = @()
+                    IPAddress       = $IPAddress
+                    Hostname        = $null
+                    MACAddress      = $null
+                    IsAlive         = $false
+                    ResponseTime    = 0
+                    OpenPorts       = @()
+                    Services        = @()
                     Vulnerabilities = @()
-                    ScanTime = 0
-                    Errors = @()
-                    Status = "Unknown"
+                    ScanTime        = 0
+                    Errors          = @()
+                    Status          = "Not Responding"
+                    DiscoveryMethod = "None"
+                    DuplicateMAC    = $false   # true if this IP already appeared with a different MAC (ARP spoof/alias)
+                    MultipleIPs     = $false   # true if this MAC was seen on another IP
                 }
-                
+
                 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-                
-                # Test connectivity first and capture response time
-                $connectivityResult = Test-SimpleConnectivity -IP $IPAddress -Timeout $TimeoutMs
-                $result.IsAlive = $connectivityResult.IsAlive
-                $result.ResponseTime = $connectivityResult.ResponseTime
-                # Retrieve MAC address for this IP
-                try {
-                    $mac = (arp -a | Select-String "\b$IPAddress\b")
-                    if ($mac) {
-                        $macParts = $mac -split '\s+'
-                        foreach ($part in $macParts) {
-                            if ($part -match '([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})') {
-                                $result.MACAddress = $part.ToUpper()
-                                break
-                            }
-                        }
-                    }
-                    if (-not $result.MACAddress) {
-                        Test-Connection -ComputerName $IPAddress -Count 1 -Quiet | Out-Null
-                        $mac = (arp -a | Select-String "\b$IPAddress\b")
-                        if ($mac) {
-                            $macParts = $mac -split '\s+'
-                            foreach ($part in $macParts) {
-                                if ($part -match '([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})') {
-                                    $result.MACAddress = $part.ToUpper()
-                                    break
-                                }
-                            }
-                        }
-                    }
-                } catch { $result.MACAddress = $null }
-                
+
+                # ---- Discovery phase: ICMP primary, TCP + UDP fallbacks ----
+                $discoveryResult = Test-ICMPWithRetry -IP $IPAddress -Timeout $TimeoutMs -Retries $MaxRetries
+
+                if (-not $discoveryResult.IsAlive) {
+                    # Fallback 1: TCP probe to a set of very common ports
+                    $tcpProbePorts = @(80, 443, 22, 445, 135, 139, 3389, 8080, 53, 25)
+                    $discoveryResult = Test-TCPProbe -IP $IPAddress -Timeout ([math]::Min($TimeoutMs, 1000)) -Retries ([math]::Min($MaxRetries, 3)) -ProbePorts $tcpProbePorts
+                }
+
+                if (-not $discoveryResult.IsAlive) {
+                    # Fallback 2: UDP DNS probe
+                    $discoveryResult = Test-UDPProbe -IP $IPAddress -Timeout ([math]::Min($TimeoutMs, 1000))
+                }
+
+                $result.IsAlive = $discoveryResult.IsAlive
+                $result.ResponseTime = $discoveryResult.ResponseTime
+                $result.DiscoveryMethod = $discoveryResult.Method
+
                 if ($result.IsAlive) {
                     $result.Status = "Alive"
-                    
-                    # Perform port scanning only if enabled
+
+                    # ---- Hostname resolution ----
+                    $result.Hostname = Resolve-HostName -IP $IPAddress
+
+                    # ---- MAC address (ARP) ----
+                    # Force an ARP entry by sending a quick ping if ARP table misses
+                    $mac = Get-MACFromARP -IP $IPAddress
+                    if (-not $mac) {
+                        try { (New-Object System.Net.NetworkInformation.Ping).Send($IPAddress, 200) | Out-Null } catch {}
+                        Start-Sleep -Milliseconds 50
+                        $mac = Get-MACFromARP -IP $IPAddress
+                    }
+                    $result.MACAddress = $mac
+
+                    # ---- Port scanning ----
                     if ($EnablePortScanning) {
                         foreach ($port in $PortList) {
-                            if (Test-PortOpen -IP $IPAddress -Port $port -Timeout $TimeoutMs) {
+                            if (Test-PortWithRetry -IP $IPAddress -Port $port -Timeout $TimeoutMs -Retries $MaxRetries) {
                                 $result.OpenPorts += $port
-                                
-                                # Perform service detection only if enabled
+
+                                $serviceInfo = @{
+                                    Port    = $port
+                                    Service = if ($ServicePorts.ContainsKey($port)) { $ServicePorts[$port] } else { "Unknown" }
+                                    IsOpen  = $true
+                                    Banner  = "N/A"
+                                }
+
                                 if ($EnableServiceDetection) {
-                                    $serviceInfo = @{
-                                        Port = $port
-                                        Service = if ($ServicePorts.ContainsKey($port)) { $ServicePorts[$port] } else { "Unknown" }
-                                        IsOpen = $true
-                                        Banner = "N/A"
+                                    # Skip banner on TLS ports (443/8443/636/993/995) as raw read returns garbage
+                                    if ($port -notin @(443, 8443, 636, 993, 995)) {
+                                        $banner = Get-Banner -IP $IPAddress -Port $port -Timeout $TimeoutMs
+                                        if ($banner) {
+                                            $serviceInfo.Banner = $banner
+                                            # Refine service name from banner
+                                            switch -Regex ($banner) {
+                                                'nginx' { $serviceInfo.Service = "nginx" }
+                                                'Apache' { $serviceInfo.Service = "Apache HTTP" }
+                                                'Microsoft-IIS' { $serviceInfo.Service = "IIS" }
+                                                'OpenSSH' { $serviceInfo.Service = "OpenSSH" }
+                                                'vsftpd' { $serviceInfo.Service = "vsftpd" }
+                                                'ProFTPD' { $serviceInfo.Service = "ProFTPD" }
+                                                'Postfix' { $serviceInfo.Service = "Postfix SMTP" }
+                                                'Exim' { $serviceInfo.Service = "Exim SMTP" }
+                                                '220.*FTP' { $serviceInfo.Service = "FTP" }
+                                                'SSH-' { $serviceInfo.Service = "SSH" }
+                                                'RFB ' { $serviceInfo.Service = "VNC" }
+                                                'Redis' { $serviceInfo.Service = "Redis" }
+                                            }
+                                            # Extract version number
+                                            if ($banner -match '(\d+\.\d+[\.\d]*)') { $serviceInfo.Version = $matches[1] }
+                                        }
                                     }
-                                    
-                                    # Add basic banner grabbing for common services
-                                    try {
-                                        if ($port -eq 80 -or $port -eq 8080) {
-                                            $serviceInfo.Banner = "HTTP Service"
-                                        }
-                                        elseif ($port -eq 443) {
-                                            $serviceInfo.Banner = "HTTPS Service"
-                                        }
-                                        elseif ($port -eq 22) {
-                                            $serviceInfo.Banner = "SSH Service"
-                                        }
-                                        elseif ($port -eq 21) {
-                                            $serviceInfo.Banner = "FTP Service"
-                                        }
+                                    else {
+                                        $serviceInfo.Banner = "TLS/SSL (banner skipped)"
                                     }
-                                    catch {
-                                        $serviceInfo.Banner = "Detection Failed"
-                                    }
-                                    
-                                    $result.Services += $serviceInfo
                                 }
-                                else {
-                                    # Just record the open port without service details
-                                    $serviceInfo = @{
-                                        Port = $port
-                                        Service = "Port Open"
-                                        IsOpen = $true
-                                    }
-                                    $result.Services += $serviceInfo
-                                }
+
+                                $result.Services += $serviceInfo
                             }
                         }
-                        
-                        # Perform vulnerability assessment only if enabled AND ports are open
-                        if ($EnableVulnScan -and $result.OpenPorts.Count -gt 0) {
-                            # Basic vulnerability checks
-                            if (21 -in $result.OpenPorts) {
-                                $result.Vulnerabilities += "FTP service detected - potential security risk"
-                            }
-                            if (23 -in $result.OpenPorts) {
-                                $result.Vulnerabilities += "Telnet service detected - unencrypted protocol"
-                            }
-                            if ($result.OpenPorts.Count -gt 10) {
-                                $result.Vulnerabilities += "Many open ports detected - potential attack surface"
-                            }
+
+                        # ---- Vulnerability assessment ----
+                        if ($EnableVulnerabilityAssessment -and $result.OpenPorts.Count -gt 0) {
+                            $result.Vulnerabilities = Get-Vulnerabilities -OpenPorts $result.OpenPorts -Services $result.Services
                         }
                     }
                 }
-                else {
-                    $result.Status = "Not Responding"
-                }
-                
+
                 $stopwatch.Stop()
                 $result.ScanTime = $stopwatch.ElapsedMilliseconds
-                
                 return $result
             }
             catch {
                 return @{
-                    IPAddress = $IPAddress
-                    MACAddress = $null
-                    IsAlive = $false
-                    Error = $_.Exception.Message
-                    Status = "Error"
+                    IPAddress       = $IPAddress
+                    Hostname        = $null
+                    MACAddress      = $null
+                    IsAlive         = $false
+                    Status          = "Error"
+                    Errors          = @($_.Exception.Message)
+                    OpenPorts       = @()
+                    Services        = @()
+                    Vulnerabilities = @()
+                    ScanTime        = 0
                 }
             }
-        }
-        
-        # Create and start jobs for all hosts at once
-        $jobs = @()
-        Write-Log "Creating $($HostList.Count) scanning jobs..." -Level ([LogLevel]::INFO)
-        
-        foreach ($hostIP in $HostList) {
-            $powerShell = [powershell]::Create()
-            $powerShell.RunspacePool = $runspacePool
-            $powerShell.AddScript($scriptBlock).AddParameter("IPAddress", $hostIP).AddParameter("PortList", $PortList).AddParameter("TimeoutMs", $TimeoutMs).AddParameter("DiscoveryMethod", $DiscoveryMethod).AddParameter("ServicePorts", $Global:ServicePorts).AddParameter("EnablePortScanning", $EnablePortScanning).AddParameter("EnableServiceDetection", $EnableServiceDetection).AddParameter("EnableVulnerabilityAssessment", $EnableVulnerabilityAssessment) | Out-Null
-            
-            $jobs += @{
-                PowerShell = $powerShell
-                Handle = $powerShell.BeginInvoke()
-                HostIP = $hostIP
-            }
-        }
-        
-        Write-Log "All jobs created. Monitoring completion with dynamic thread management..." -Level ([LogLevel]::INFO)
-        
-        # Wait for jobs to complete with progress monitoring and dynamic thread adjustment
+        }  # end $scriptBlock
+
+        # -----------------------------------------------------------------------
+        # Submit jobs in batches to avoid creating tens-of-thousands of runspace
+        # objects at once (critical for /16 or larger ranges)
+        # -----------------------------------------------------------------------
+        $allJobs = [System.Collections.Generic.List[hashtable]]::new()
         $completedJobs = 0
         $lastProgressReport = Get-Date
-        
-        while ($completedJobs -lt $jobs.Count) {
-            Start-Sleep -Milliseconds 100
-            
-            # Check for completed jobs
-            for ($i = 0; $i -lt $jobs.Count; $i++) {
-                if ($jobs[$i].Handle.IsCompleted -and $jobs[$i].PowerShell) {
+        $hostIndex = 0
+
+        Write-Log "Submitting hosts in batches of $batchSize..." -Level ([LogLevel]::INFO)
+
+        while ($hostIndex -lt $HostList.Count -or $allJobs.Count -gt 0) {
+
+            # Fill up to batchSize active jobs
+            while ($hostIndex -lt $HostList.Count -and $allJobs.Count -lt $batchSize) {
+                $hostIP = $HostList[$hostIndex++]
+                $ps = [powershell]::Create()
+                $ps.RunspacePool = $runspacePool
+                [void]$ps.AddScript($scriptBlock)
+                [void]$ps.AddParameter("IPAddress", $hostIP)
+                [void]$ps.AddParameter("PortList", $PortList)
+                [void]$ps.AddParameter("TimeoutMs", $TimeoutMs)
+                [void]$ps.AddParameter("DiscoveryMethod", $DiscoveryMethod)
+                [void]$ps.AddParameter("ServicePorts", $Global:ServicePorts)
+                [void]$ps.AddParameter("EnablePortScanning", $EnablePortScanning)
+                [void]$ps.AddParameter("EnableServiceDetection", $EnableServiceDetection)
+                [void]$ps.AddParameter("EnableVulnerabilityAssessment", $EnableVulnerabilityAssessment)
+                [void]$ps.AddParameter("MaxRetries", 12)
+
+                $allJobs.Add(@{ PS = $ps; Handle = $ps.BeginInvoke(); HostIP = $hostIP })
+            }
+
+            Start-Sleep -Milliseconds 80
+
+            # Harvest completed jobs
+            for ($i = $allJobs.Count - 1; $i -ge 0; $i--) {
+                $job = $allJobs[$i]
+                if ($job.Handle.IsCompleted) {
                     try {
-                        $result = $jobs[$i].PowerShell.EndInvoke($jobs[$i].Handle)
-                        $allResults += $result
-                        
-                        if ($result.IsAlive) {
-                            $Global:ScriptConfig.TotalOpenPorts += $result.OpenPorts.Count
+                        $res = $job.PS.EndInvoke($job.Handle)
+                        if ($res) {
+                            $allResults += $res
+                            if ($res.IsAlive) {
+                                $Global:ScriptConfig.TotalOpenPorts += $res.OpenPorts.Count
+                            }
                         }
                     }
                     catch {
-                        Write-Log "Job completion error for $($jobs[$i].HostIP): $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
+                        Write-Log "Job error for $($job.HostIP): $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
                         $allResults += @{
-                            IPAddress = $jobs[$i].HostIP
-                            MACAddress = $null
-                            IsAlive = $false
-                            Error = $_.Exception.Message
-                            Status = "JobError"
+                            IPAddress = $job.HostIP; Hostname = $null; MACAddress = $null
+                            IsAlive = $false; Status = "JobError"; Errors = @($_.Exception.Message)
+                            OpenPorts = @(); Services = @(); Vulnerabilities = @(); ScanTime = 0
                         }
                     }
                     finally {
-                        $jobs[$i].PowerShell.Dispose()
-                        $jobs[$i].PowerShell = $null
+                        try { $job.PS.Dispose() } catch {}
+                        $allJobs.RemoveAt($i)
                         $completedJobs++
                     }
                 }
             }
-            
-            # Progress reporting every 30 seconds
+
+            # Progress every 30 seconds
             $now = Get-Date
             if (($now - $lastProgressReport).TotalSeconds -ge 30) {
-                $percentComplete = [math]::Round(($completedJobs / $HostList.Count) * 100, 1)
-                $message = "Progress: $completedJobs/$($HostList.Count) hosts completed " + $percentComplete + "%, running $($script:currentScanThreads) threads"
-                Write-Log $message -Level ([LogLevel]::INFO)
+                $pct = [math]::Round(($completedJobs / $HostList.Count) * 100, 1)
+                Write-Log "Progress: $completedJobs/$($HostList.Count) hosts ($pct%), threads: $($script:currentScanThreads)" -Level ([LogLevel]::INFO)
                 $lastProgressReport = $now
             }
         }
-        
+
         # Cleanup runspace pool
         $runspacePool.Close()
         $runspacePool.Dispose()
-        
+
+        # -----------------------------------------------------------------------
+        # Post-scan: detect devices with multiple IPs and same-IP multiple MACs
+        # -----------------------------------------------------------------------
+        $macToIPs = @{}   # MAC -> list of IPs (detect multi-IP devices)
+        $ipToMACs = @{}   # IP  -> list of MACs (detect duplicate IPs / ARP anomalies)
+
+        foreach ($r in $allResults) {
+            if ($r.IsAlive -and $r.MACAddress) {
+                $m = $r.MACAddress.ToUpper()
+                $ip = $r.IPAddress
+                if (-not $macToIPs.ContainsKey($m)) { $macToIPs[$m] = [System.Collections.Generic.List[string]]::new() }
+                if (-not $ipToMACs.ContainsKey($ip)) { $ipToMACs[$ip] = [System.Collections.Generic.List[string]]::new() }
+                if ($ip -notin $macToIPs[$m]) { $macToIPs[$m].Add($ip) }
+                if ($m -notin $ipToMACs[$ip]) { $ipToMACs[$ip].Add($m) }
+            }
+        }
+
+        foreach ($r in $allResults) {
+            if ($r.IsAlive -and $r.MACAddress) {
+                $m = $r.MACAddress.ToUpper()
+                $ip = $r.IPAddress
+                # Device has multiple IPs (same MAC, different IPs)
+                if ($macToIPs[$m].Count -gt 1) {
+                    $r.MultipleIPs = $true
+                    $otherIPs = ($macToIPs[$m] | Where-Object { $_ -ne $ip }) -join ', '
+                    if ($r.Vulnerabilities -notcontains "INFO: Multiple IPs on same MAC ($m): $otherIPs") {
+                        $r.Vulnerabilities += "INFO: Device has multiple IPs. Same MAC ($m) also seen at: $otherIPs"
+                    }
+                }
+                # Multiple devices sharing the same IP (ARP collision / alias / conflict)
+                if ($ipToMACs[$ip].Count -gt 1) {
+                    $r.DuplicateMAC = $true
+                    $otherMACs = ($ipToMACs[$ip] | Where-Object { $_ -ne $m }) -join ', '
+                    if ($r.Vulnerabilities -notcontains "WARNING: IP $ip shared by multiple MACs") {
+                        $r.Vulnerabilities += "WARNING: IP $ip shared by multiple MACs (possible ARP conflict). Other MACs: $otherMACs"
+                    }
+                }
+            }
+        }
+
         # Final statistics
         $totalElapsed = (Get-Date) - $scanStartTime
         $liveHosts = ($allResults | Where-Object { $_.IsAlive }).Count
         $totalOpenPorts = ($allResults | Where-Object { $_.OpenPorts } | ForEach-Object { $_.OpenPorts.Count } | Measure-Object -Sum).Sum
-        
-        # Update global configuration counters
+
         $Global:ScriptConfig.ScannedHosts = $HostList.Count
         $Global:ScriptConfig.LiveHosts = $liveHosts
         $Global:ScriptConfig.TotalOpenPorts = $totalOpenPorts
-        
+
         Write-Log "Adaptive scan completed successfully!" -Level ([LogLevel]::INFO)
         Write-Log "  - Total time: $([math]::Round($totalElapsed.TotalMinutes, 1)) minutes" -Level ([LogLevel]::INFO)
         Write-Log "  - Hosts scanned: $($HostList.Count)" -Level ([LogLevel]::INFO)
@@ -2855,31 +3118,31 @@ function Get-SystemPerformanceTier {
         # Calculate system performance score based on CPU and Memory
         # CPU component (0-50 points) - logarithmic scaling to handle extreme systems
         $cpuScore = if ($LogicalProcessors -le 1) { 5 }
-                   elseif ($LogicalProcessors -le 2) { 10 }
-                   elseif ($LogicalProcessors -le 4) { 20 }
-                   elseif ($LogicalProcessors -le 8) { 30 }
-                   elseif ($LogicalProcessors -le 16) { 40 }
-                   elseif ($LogicalProcessors -le 32) { 45 }
-                   else { 50 }  # 32+ cores = maximum CPU score
+        elseif ($LogicalProcessors -le 2) { 10 }
+        elseif ($LogicalProcessors -le 4) { 20 }
+        elseif ($LogicalProcessors -le 8) { 30 }
+        elseif ($LogicalProcessors -le 16) { 40 }
+        elseif ($LogicalProcessors -le 32) { 45 }
+        else { 50 }  # 32+ cores = maximum CPU score
         
         # Memory component (0-50 points) - progressive scaling
         $memoryScore = if ($FreeMemoryMB -lt 1024) { 5 }        # <1GB free
-                      elseif ($FreeMemoryMB -lt 2048) { 10 }     # 1-2GB free
-                      elseif ($FreeMemoryMB -lt 4096) { 20 }     # 2-4GB free
-                      elseif ($FreeMemoryMB -lt 8192) { 30 }     # 4-8GB free
-                      elseif ($FreeMemoryMB -lt 16384) { 40 }    # 8-16GB free
-                      elseif ($FreeMemoryMB -lt 32768) { 45 }    # 16-32GB free
-                      else { 50 }                                # 32GB+ free = maximum memory score
+        elseif ($FreeMemoryMB -lt 2048) { 10 }     # 1-2GB free
+        elseif ($FreeMemoryMB -lt 4096) { 20 }     # 2-4GB free
+        elseif ($FreeMemoryMB -lt 8192) { 30 }     # 4-8GB free
+        elseif ($FreeMemoryMB -lt 16384) { 40 }    # 8-16GB free
+        elseif ($FreeMemoryMB -lt 32768) { 45 }    # 16-32GB free
+        else { 50 }                                # 32GB+ free = maximum memory score
         
         # Calculate total performance score (0-100)
         $totalScore = $cpuScore + $memoryScore
         
         # Determine tier based on total score
         $tier = if ($totalScore -ge 90) { "Ultra" }        # 90-100: Maximum performance systems
-               elseif ($totalScore -ge 70) { "High" }      # 70-89: High performance systems
-               elseif ($totalScore -ge 50) { "Medium" }    # 50-69: Medium-range systems
-               elseif ($totalScore -ge 30) { "Low" }       # 30-49: Low-end systems
-               else { "Minimal" }                          # 0-29: Minimal/embedded systems
+        elseif ($totalScore -ge 70) { "High" }      # 70-89: High performance systems
+        elseif ($totalScore -ge 50) { "Medium" }    # 50-69: Medium-range systems
+        elseif ($totalScore -ge 30) { "Low" }       # 30-49: Low-end systems
+        else { "Minimal" }                          # 0-29: Minimal/embedded systems
         
         Write-Log "System Performance Analysis:" -Level ([LogLevel]::DEBUG)
         Write-Log "  - CPU Score: $cpuScore/50" -Level ([LogLevel]::DEBUG)
@@ -3044,12 +3307,15 @@ function Export-ScanResults {
             text-align: left; 
             border: none;
         }
-        .header-table th:nth-child(1), .body-table td:nth-child(1) { width: 15%; }
-        .header-table th:nth-child(2), .body-table td:nth-child(2) { width: 15%; }
-        .header-table th:nth-child(3), .body-table td:nth-child(3) { width: 20%; }
-        .header-table th:nth-child(4), .body-table td:nth-child(4) { width: 25%; }
-        .header-table th:nth-child(5), .body-table td:nth-child(5) { width: 20%; }
-        .header-table th:nth-child(6), .body-table td:nth-child(6) { width: 8%; }
+        /* 8 columns: Status | IP | Hostname | MAC | Open Ports | Services | Vulnerabilities | Response Time */
+        .header-table th:nth-child(1), .body-table td:nth-child(1) { width: 7%; }
+        .header-table th:nth-child(2), .body-table td:nth-child(2) { width: 10%; }
+        .header-table th:nth-child(3), .body-table td:nth-child(3) { width: 14%; }
+        .header-table th:nth-child(4), .body-table td:nth-child(4) { width: 13%; }
+        .header-table th:nth-child(5), .body-table td:nth-child(5) { width: 14%; }
+        .header-table th:nth-child(6), .body-table td:nth-child(6) { width: 14%; }
+        .header-table th:nth-child(7), .body-table td:nth-child(7) { width: 20%; }
+        .header-table th:nth-child(8), .body-table td:nth-child(8) { width: 8%; }
         th { 
             background: #34495e; 
             color: white; 
@@ -3103,15 +3369,17 @@ function Export-ScanResults {
         @media (max-width: 768px) {
             .stats { flex-direction: column; }
             .stat-card { margin: 5px 0; }
-            .table-container { font-size: 12px; }
+            .table-container { font-size: 11px; }
             .table-body-box { max-height: 400px; }
-            th, td { padding: 8px 4px; }
-            .header-table th:nth-child(1), .body-table td:nth-child(1) { width: 20%; }
-            .header-table th:nth-child(2), .body-table td:nth-child(2) { width: 15%; }
-            .header-table th:nth-child(3), .body-table td:nth-child(3) { width: 20%; }
-            .header-table th:nth-child(4), .body-table td:nth-child(4) { width: 20%; }
-            .header-table th:nth-child(5), .body-table td:nth-child(5) { width: 15%; }
-            .header-table th:nth-child(6), .body-table td:nth-child(6) { width: 10%; }
+            th, td { padding: 6px 3px; }
+            .header-table th:nth-child(1), .body-table td:nth-child(1) { width: 8%; }
+            .header-table th:nth-child(2), .body-table td:nth-child(2) { width: 12%; }
+            .header-table th:nth-child(3), .body-table td:nth-child(3) { width: 15%; }
+            .header-table th:nth-child(4), .body-table td:nth-child(4) { width: 13%; }
+            .header-table th:nth-child(5), .body-table td:nth-child(5) { width: 13%; }
+            .header-table th:nth-child(6), .body-table td:nth-child(6) { width: 13%; }
+            .header-table th:nth-child(7), .body-table td:nth-child(7) { width: 18%; }
+            .header-table th:nth-child(8), .body-table td:nth-child(8) { width: 8%; }
         }
 
         /* Print styles: ensure the entire table is visible and not clipped */
@@ -3192,9 +3460,10 @@ function Export-ScanResults {
                 <table class="header-table">
                     <thead>
                         <tr>
-                            <th>IP Address</th>
-                            <th>MAC Address</th>
                             <th>Status</th>
+                            <th>IP Address</th>
+                            <th>Hostname</th>
+                            <th>MAC Address</th>
                             <th>Open Ports</th>
                             <th>Services</th>
                             <th>Vulnerabilities</th>
@@ -3223,12 +3492,14 @@ function Export-ScanResults {
                     $serviceArray += "$($service.Port):$($service.Service)"
                 }
                 $serviceArray -join ', '
-            } else {
+            }
+            else {
                 ''
             }
             $vulnerabilitiesList = if ($result.Vulnerabilities -and $result.Vulnerabilities.Count -gt 0) {
                 ($result.Vulnerabilities -join ', ')
-            } else {
+            }
+            else {
                 ''
             }
             $statusClass = switch ($result.Status) {
@@ -3238,7 +3509,8 @@ function Export-ScanResults {
             }
             $latency = if ($null -ne $result.ResponseTime -and $result.ResponseTime -gt 0) {
                 "$($result.ResponseTime) ms"
-            } else {
+            }
+            else {
                 ''
             }
             # Only add rows with a valid IP and at least one other non-empty field
@@ -3246,20 +3518,24 @@ function Export-ScanResults {
                 $openPortsList -or $servicesList -or $vulnerabilitiesList -or $latency -or $result.Status -or $result.MACAddress
             )
             if ($hasData) {
-                # Safely encode HTML entities to prevent issues
+                # Safely encode HTML entities to prevent XSS in the report
+                $safeStatus = [System.Web.HttpUtility]::HtmlEncode($(if ($result.Status) { $result.Status } else { 'Unknown' }))
                 $safeIPAddress = [System.Web.HttpUtility]::HtmlEncode($result.IPAddress)
-                $safeMAC = if ($result.MACAddress) { [System.Web.HttpUtility]::HtmlEncode($result.MACAddress) } else { 'N/A' }
-                $safeOpenPorts = if ($openPortsList) { [System.Web.HttpUtility]::HtmlEncode($openPortsList) } else { 'None' }
-                $safeServices = if ($servicesList) { [System.Web.HttpUtility]::HtmlEncode($servicesList) } else { 'None' }
-                $safeVulnerabilities = if ($vulnerabilitiesList) { [System.Web.HttpUtility]::HtmlEncode($vulnerabilitiesList) } else { 'None' }
-                $safeLatency = if ($latency) { [System.Web.HttpUtility]::HtmlEncode($latency) } else { 'N/A' }
-                $safeStatus = if ($result.Status) { [System.Web.HttpUtility]::HtmlEncode($result.Status) } else { 'Unknown' }
-                # Build table row using proper string concatenation
+                $safeHostname = [System.Web.HttpUtility]::HtmlEncode($(if ($result.Hostname) { $result.Hostname } else { 'N/A' }))
+                $safeMAC = [System.Web.HttpUtility]::HtmlEncode($(if ($result.MACAddress) { $result.MACAddress } else { 'N/A' }))
+                $safeOpenPorts = [System.Web.HttpUtility]::HtmlEncode($(if ($openPortsList) { $openPortsList } else { 'None' }))
+                $safeServices = [System.Web.HttpUtility]::HtmlEncode($(if ($servicesList) { $servicesList } else { 'None' }))
+                $safeVulnerabilities = [System.Web.HttpUtility]::HtmlEncode($(if ($vulnerabilitiesList) { $vulnerabilitiesList } else { 'None' }))
+                $safeLatency = [System.Web.HttpUtility]::HtmlEncode($(if ($latency) { $latency } else { 'N/A' }))
+                # data-alive attribute used by filterLiveHosts JS
+                $isAliveAttr = if ($result.IsAlive) { 'true' } else { 'false' }
+                # Build table row — Status column is FIRST
                 $tableRow = @"
-                        <tr>
-                            <td>$safeIPAddress</td>
-                            <td>$safeMAC</td>
+                        <tr data-alive="$isAliveAttr">
                             <td><span class="$statusClass">$safeStatus</span></td>
+                            <td>$safeIPAddress</td>
+                            <td>$safeHostname</td>
+                            <td>$safeMAC</td>
                             <td>$safeOpenPorts</td>
                             <td>$safeServices</td>
                             <td>$safeVulnerabilities</td>
@@ -3318,8 +3594,9 @@ function Export-ScanResults {
             }).join(',');
             csvContent += headerData + '\n';
             
-            // Add body rows
+            // Add body rows — only export currently visible rows
             bodyRows.forEach(row => {
+                if (row.style.display === 'none') return;
                 const cells = row.querySelectorAll('td');
                 const rowData = Array.from(cells).map(cell => {
                     let text = cell.textContent || '';
@@ -3343,9 +3620,8 @@ function Export-ScanResults {
             const bodyTable = document.getElementById('resultsTable');
             const rows = bodyTable.querySelectorAll('tbody tr');
             rows.forEach(row => {
-                const statusCell = row.querySelector('td:nth-child(2)');
-                const isAlive = statusCell && statusCell.textContent.includes('Alive');
-                row.style.display = isAlive ? '' : 'none';
+                // Rely on the data-alive attribute set server-side — no fragile text matching
+                row.style.display = (row.getAttribute('data-alive') === 'true') ? '' : 'none';
             });
         }
 
@@ -3389,19 +3665,23 @@ function Export-ScanResults {
             $openPortsList = if ($result.OpenPorts) { $result.OpenPorts -join ', ' } else { 'None' }
             $servicesList = if ($result.Services) { 
                 ($result.Services | ForEach-Object { "$($_.Port):$($_.Service)" }) -join ', ' 
-            } else { 
+            }
+            else { 
                 'None' 
             }
             $vulnerabilitiesList = if ($result.Vulnerabilities) { $result.Vulnerabilities -join ', ' } else { 'None' }
             
             $csvData += [PSCustomObject]@{
+                Status          = if ($result.Status) { $result.Status } else { 'Unknown' }
                 IPAddress       = $result.IPAddress
+                Hostname        = if ($result.Hostname) { $result.Hostname } else { 'N/A' }
                 MACAddress      = if ($result.MACAddress) { $result.MACAddress } else { 'N/A' }
-                Status          = $result.Status
                 OpenPorts       = $openPortsList
                 Services        = $servicesList
                 Vulnerabilities = $vulnerabilitiesList
                 Latency         = if ($null -ne $result.ResponseTime -and $result.ResponseTime -gt 0) { "$($result.ResponseTime) ms" } else { 'N/A' }
+                MultipleIPs     = if ($result.MultipleIPs) { 'Yes' } else { 'No' }
+                DuplicateMAC    = if ($result.DuplicateMAC) { 'Yes' } else { 'No' }
             }
         }
         
@@ -3546,24 +3826,32 @@ function Start-NetworkScan {
         if (-not $MaxThreads) {
             Write-Log "Auto-calculating optimal thread count based on system resources..." -Level ([LogLevel]::INFO)
             $MaxThreads = Get-OptimalThreadCount -DefaultThreads 500 -TotalTargets $hostList.Count
-            
+
+            # Fetch actual free memory for tier check
+            $freeMemForTier = 4096
+            try {
+                $osInfo = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+                $freeMemForTier = [math]::Round($osInfo.FreePhysicalMemory / 1024)
+            }
+            catch { }
+
             # Dynamic validation based on system performance tier
-            $systemTier = Get-SystemPerformanceTier -LogicalProcessors ([int]$env:NUMBER_OF_PROCESSORS) -FreeMemoryMB 0
+            $systemTier = Get-SystemPerformanceTier -LogicalProcessors ([int]$env:NUMBER_OF_PROCESSORS) -FreeMemoryMB $freeMemForTier
             $minimumThreads = switch ($systemTier) {
-                "Ultra"   { 500 }
-                "High"    { 300 }
-                "Medium"  { 200 }
-                "Low"     { 100 }
+                "Ultra" { 500 }
+                "High" { 300 }
+                "Medium" { 200 }
+                "Low" { 100 }
                 "Minimal" { 50 }
-                default   { 100 }
+                default { 100 }
             }
             $maximumThreads = switch ($systemTier) {
-                "Ultra"   { 5000 }
-                "High"    { 3000 }
-                "Medium"  { 2000 }
-                "Low"     { 1000 }
+                "Ultra" { 5000 }
+                "High" { 3000 }
+                "Medium" { 2000 }
+                "Low" { 1000 }
                 "Minimal" { 500 }
-                default   { 1000 }
+                default { 1000 }
             }
             
             if ($MaxThreads -lt $minimumThreads) {
