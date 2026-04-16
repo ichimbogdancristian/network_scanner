@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Enhanced Network Scanner with Vulnerability Assessment
+    Enhanced Network Scanner
     
 .DESCRIPTION
-    A comprehensive network scanning tool with service detection, vulnerability assessment,
+    A comprehensive network scanning tool with service detection,
     memory monitoring, and intelligent resource management capabilities.
     
 .PARAMETER NetworkRange
@@ -33,9 +33,6 @@
 .PARAMETER SMTPUsername
     SMTP username for authentication
     
-.PARAMETER EnableVulnScan
-    Enable vulnerability assessment
-    
 .PARAMETER MemoryLimitMB
     Memory limit in MB before triggering garbage collection (default: 1024)
     
@@ -43,7 +40,7 @@
     Enable verbose output
     
 .EXAMPLE
-    .\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -EnableVulnScan -VerboseOutput
+    .\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -VerboseOutput
     
 .EXAMPLE
     .\Enhanced_Network_Scanner.ps1 -NetworkRange "10.0.0.0/16" -Ports @(80,443,22,21) -OutputPath "C:\Scans"
@@ -79,19 +76,15 @@
    - Port scanning capabilities
    - Service detection and banner grabbing
 
-4. VULNERABILITY ASSESSMENT
-   - Security checks and assessments
-   - Compliance validation
-
-5. THREAD MANAGEMENT
+4. THREAD MANAGEMENT
    - Intelligent thread optimization
    - Resource management
 
-6. REPORTING & OUTPUT
+5. REPORTING & OUTPUT
    - Result formatting and export
    - Email notifications
 
-7. MAIN EXECUTION FLOW
+6. MAIN EXECUTION FLOW
    - Parameter validation
    - Scanning orchestration
    - Cleanup and finalization
@@ -107,7 +100,10 @@ param(
     [Parameter(Mandatory = $false, HelpMessage = "Network range to scan (e.g., '192.168.1.0/24')")]
     [ValidateScript({ 
             if ([string]::IsNullOrEmpty($_)) { return $true }
-            return $_ -match '^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$'
+            if ($_ -notmatch '^(\d{1,3}\.){3}\d{1,3}\/(\d{1,2})$') { return $false }
+            $cidr = [int]$Matches[2]
+            if ($cidr -lt 8 -or $cidr -gt 30) { throw "CIDR prefix must be between /8 and /30. Got: /$cidr" }
+            return $true
         })]
     [string]$NetworkRange,
     
@@ -165,9 +161,6 @@ param(
     [Parameter(HelpMessage = "SMTP username for authentication")]
     [string]$SMTPUsername,
     
-    [Parameter(HelpMessage = "Enable vulnerability assessment")]
-    [switch]$EnableVulnScan,
-    
     [Parameter(HelpMessage = "Memory limit in MB before triggering garbage collection")]
     [ValidateRange(50, 4096)]
     [int]$MemoryLimitMB = 1024,
@@ -186,7 +179,6 @@ Add-Type -AssemblyName System.Web
 $script:NetworkRange = if ([string]::IsNullOrWhiteSpace($NetworkRange)) { $null } else { $NetworkRange }
 $script:EnablePortScanning = $true
 $script:EnableServiceDetection = $true
-$script:EnableVulnScan = $EnableVulnScan
 
 # Global script variables
 $Global:ScriptConfig = @{
@@ -197,7 +189,6 @@ $Global:ScriptConfig = @{
     ScannedHosts              = 0
     LiveHosts                 = 0
     TotalOpenPorts            = 0
-    VulnerabilitiesFound      = 0
     ProcessId                 = $PID
     EnablePerformanceCounters = $true
     MemoryMonitor             = $null
@@ -290,14 +281,6 @@ enum HostStatus {
     Filtered
     Unreachable
     TimedOut
-}
-
-# Vulnerability severity levels
-enum VulnerabilitySeverity {
-    Low
-    Medium
-    High
-    Critical
 }
 
 # Log levels
@@ -858,23 +841,6 @@ function Initialize-InteractiveSession {
             Write-Host "✗ Service detection disabled (requires port scanning)" -ForegroundColor Gray
         }
         
-        # 4. Vulnerability Assessment Option
-        if ($script:EnablePortScanning) {
-            $enableVulnAssessment = Get-UserInput -Prompt "Perform vulnerability assessment?" -IsYesNo -DefaultYesNo "Y"
-            if ($enableVulnAssessment) {
-                Write-Host "✓ Vulnerability assessment enabled" -ForegroundColor Green
-                $script:EnableVulnScan = $true
-            }
-            else {
-                Write-Host "✗ Vulnerability assessment disabled" -ForegroundColor Yellow
-                $script:EnableVulnScan = $false
-            }
-        }
-        else {
-            $script:EnableVulnScan = $false
-            Write-Host "✗ Vulnerability assessment disabled (requires port scanning)" -ForegroundColor Gray
-        }
-        
         # Summary
         Write-Host "`n" -NoNewline
         Write-Host "================================================================================================" -ForegroundColor Cyan
@@ -884,7 +850,6 @@ function Initialize-InteractiveSession {
         Write-Host "Total Hosts:             $($hostList.Count)" -ForegroundColor White
         Write-Host "Port Scanning:           $(if ($script:EnablePortScanning) { 'Enabled' } else { 'Disabled' })" -ForegroundColor $(if ($script:EnablePortScanning) { 'Green' } else { 'Yellow' })
         Write-Host "Service Detection:       $(if ($script:EnableServiceDetection) { 'Enabled' } else { 'Disabled' })" -ForegroundColor $(if ($script:EnableServiceDetection) { 'Green' } else { 'Yellow' })
-        Write-Host "Vulnerability Assessment: $(if ($script:EnableVulnScan) { 'Enabled' } else { 'Disabled' })" -ForegroundColor $(if ($script:EnableVulnScan) { 'Green' } else { 'Yellow' })
         Write-Host "Ports to Scan:           $($Ports -join ', ')" -ForegroundColor White
         Write-Host "Discovery Method:        $Discovery" -ForegroundColor White
         Write-Host "Output Directory:        $OutputPath" -ForegroundColor White
@@ -959,7 +924,7 @@ function Get-NetworkHosts {
 
 #endregion
 
-#region 5. THREAD MANAGEMENT
+#region 4. THREAD MANAGEMENT
 
 function Get-OptimalThreadCount {
     <#
@@ -1158,13 +1123,20 @@ function Start-ResourceMonitor {
         $script:currentScanThreads = 100  # Safe fallback default
     }
     
+    # Store the callback at script scope so event actions can access it
+    $script:resourceMonitorCallback = $OnThreadAdjustment
+    # Store threshold at script scope so event actions can access it
+    $script:resourceThreshold = $FreeResourceThreshold
+    
     # Initial wait flag
     $script:initialWaitCompleted = $false
     
-    # Main monitoring action with 10% adjustment logic - DEFINED FIRST
+    # Main monitoring action — references $script: variables instead of parent-scope locals
     $monitoringAction = {
         try {
             if (-not $script:resourceMonitoringActive -or -not $script:initialWaitCompleted) { return }
+            
+            $threshold = $script:resourceThreshold
             
             # Get current resource metrics
             $cpuUtilization = 0
@@ -1195,9 +1167,9 @@ function Start-ResourceMonitor {
             $newThreads = $oldThreads
             $adjustmentReason = ""
             
-            # Check if ANY free resource is less than 30%
-            $needDecrease = ($freeCPU -lt $FreeResourceThreshold) -or ($freeMemory -lt $FreeResourceThreshold)
-            $canIncrease = ($freeCPU -gt $FreeResourceThreshold) -and ($freeMemory -gt $FreeResourceThreshold)
+            # Check if ANY free resource is less than threshold
+            $needDecrease = ($freeCPU -lt $threshold) -or ($freeMemory -lt $threshold)
+            $canIncrease = ($freeCPU -gt $threshold) -and ($freeMemory -gt $threshold)
             
             if ($needDecrease) {
                 # Decrease threads by 10%
@@ -1223,9 +1195,9 @@ function Start-ResourceMonitor {
                 Write-Log $message -Level ([LogLevel]::INFO)
                 
                 # Call adjustment callback if provided
-                if ($OnThreadAdjustment) {
+                if ($script:resourceMonitorCallback) {
                     try {
-                        & $OnThreadAdjustment $newThreads $oldThreads $adjustmentReason
+                        & $script:resourceMonitorCallback $newThreads $oldThreads $adjustmentReason
                     }
                     catch {
                         Write-Log "Thread adjustment callback error: $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
@@ -1244,23 +1216,28 @@ function Start-ResourceMonitor {
         }
     }
     
+    # Store monitoring action at script scope for the initial wait action to reference
+    $script:monitoringActionBlock = $monitoringAction
+    # Store interval at script scope for the initial wait action
+    $script:monitorIntervalSeconds = $IntervalSeconds
+    
     # Create initial wait timer
     $script:initialWaitTimer = New-Object System.Timers.Timer
     $script:initialWaitTimer.Interval = $InitialWaitSeconds * 1000
     $script:initialWaitTimer.AutoReset = $false
     
-    # Initial wait completion action
+    # Initial wait completion action — references $script: variables
     $initialWaitAction = {
-        Write-Log "Resource monitor: Initial ${InitialWaitSeconds}s wait completed, starting periodic monitoring" -Level ([LogLevel]::INFO)
+        Write-Log "Resource monitor: Initial wait completed, starting periodic monitoring" -Level ([LogLevel]::INFO)
         $script:initialWaitCompleted = $true
         
         # Start the main monitoring timer
         $script:resourceTimer = New-Object System.Timers.Timer
-        $script:resourceTimer.Interval = $IntervalSeconds * 1000
+        $script:resourceTimer.Interval = $script:monitorIntervalSeconds * 1000
         $script:resourceTimer.AutoReset = $true
         
         # Register the main monitoring action
-        Register-ObjectEvent -InputObject $script:resourceTimer -EventName Elapsed -Action $monitoringAction | Out-Null
+        Register-ObjectEvent -InputObject $script:resourceTimer -EventName Elapsed -Action $script:monitoringActionBlock | Out-Null
         $script:resourceTimer.Start()
     }
     
@@ -1334,10 +1311,7 @@ function Start-AdaptiveNetworkScan {
         [bool]$EnablePortScanning = $true,
         
         [Parameter()]
-        [bool]$EnableServiceDetection = $true,
-        
-        [Parameter()]
-        [bool]$EnableVulnerabilityAssessment = $true
+        [bool]$EnableServiceDetection = $true
     )
     
     $allResults = [System.Collections.Generic.List[object]]::new()
@@ -1383,7 +1357,6 @@ function Start-AdaptiveNetworkScan {
         #   - MAC address retrieval
         #   - Port scanning with up to 12 retries per port
         #   - Banner grabbing for common services
-        #   - Structured vulnerability assessment
         #   - Detection of multiple MACs on the same IP (ARP anomaly)
         # -------------------------------------------------------------------------
         $scriptBlock = {
@@ -1395,7 +1368,6 @@ function Start-AdaptiveNetworkScan {
                 $ServicePorts,
                 $EnablePortScanning,
                 $EnableServiceDetection,
-                $EnableVulnerabilityAssessment,
                 $MaxRetries           # 12
             )
 
@@ -1559,28 +1531,6 @@ function Start-AdaptiveNetworkScan {
                 return $null
             }
 
-            # --- Vulnerability checks (mirrors the full Test-HostVulnerabilities logic) ---
-            function Get-Vulnerabilities {
-                param($OpenPorts, $Services)
-                $vulns = [System.Collections.Generic.List[string]]::new()
-                foreach ($svc in $Services) {
-                    switch -Regex ($svc.Service) {
-                        'Telnet' { $vulns.Add("HIGH: Telnet (port $($svc.Port)) — clear-text credentials") }
-                        'FTP' { if ($svc.Banner -notmatch 'FTPS|SFTP') { $vulns.Add("MEDIUM: FTP (port $($svc.Port)) — clear-text credentials; use FTPS/SFTP") } }
-                        'SMB' { $vulns.Add("MEDIUM: SMB (port $($svc.Port)) — restrict to trusted networks") }
-                        'RDP' { $vulns.Add("HIGH: RDP (port $($svc.Port)) — brute-force target; use VPN + NLA") }
-                        'SNMP' { $vulns.Add("MEDIUM: SNMP (port $($svc.Port)) — use SNMPv3; restrict community strings") }
-                        'HTTP$' { if (443 -in $OpenPorts) { $vulns.Add("MEDIUM: HTTP+HTTPS co-hosted (port $($svc.Port)) — risk of downgrade; enforce HSTS") } }
-                    }
-                }
-                if ($OpenPorts.Count -gt 10) { $vulns.Add("LOW: $($OpenPorts.Count) open ports — reduced attack surface recommended") }
-                if (21 -in $OpenPorts -and 22 -notin $OpenPorts) { $vulns.Add("MEDIUM: FTP present but no SSH — add SFTP") }
-                if (23 -in $OpenPorts) { $vulns.Add("HIGH: Telnet port 23 open — decommission immediately") }
-                if (6379 -in $OpenPorts) { $vulns.Add("CRITICAL: Redis (port 6379) exposed — requires authentication") }
-                if (27017 -in $OpenPorts) { $vulns.Add("CRITICAL: MongoDB (port 27017) exposed — requires authentication") }
-                return $vulns.ToArray()
-            }
-
             # ==================================================================
             # MAIN HOST SCAN LOGIC
             # ==================================================================
@@ -1593,7 +1543,6 @@ function Start-AdaptiveNetworkScan {
                     ResponseTime    = 0
                     OpenPorts       = @()
                     Services        = @()
-                    Vulnerabilities = @()
                     ScanTime        = 0
                     Errors          = @()
                     Status          = "Not Responding"
@@ -1684,11 +1633,6 @@ function Start-AdaptiveNetworkScan {
                                 $result.Services += $serviceInfo
                             }
                         }
-
-                        # ---- Vulnerability assessment ----
-                        if ($EnableVulnerabilityAssessment -and $result.OpenPorts.Count -gt 0) {
-                            $result.Vulnerabilities = Get-Vulnerabilities -OpenPorts $result.OpenPorts -Services $result.Services
-                        }
                     }
                 }
 
@@ -1698,16 +1642,15 @@ function Start-AdaptiveNetworkScan {
             }
             catch {
                 return @{
-                    IPAddress       = $IPAddress
-                    Hostname        = $null
-                    MACAddress      = $null
-                    IsAlive         = $false
-                    Status          = "Error"
-                    Errors          = @($_.Exception.Message)
-                    OpenPorts       = @()
-                    Services        = @()
-                    Vulnerabilities = @()
-                    ScanTime        = 0
+                    IPAddress  = $IPAddress
+                    Hostname   = $null
+                    MACAddress = $null
+                    IsAlive    = $false
+                    Status     = "Error"
+                    Errors     = @($_.Exception.Message)
+                    OpenPorts  = @()
+                    Services   = @()
+                    ScanTime   = 0
                 }
             }
         }  # end $scriptBlock
@@ -1738,7 +1681,6 @@ function Start-AdaptiveNetworkScan {
                 [void]$ps.AddParameter("ServicePorts", $Global:ServicePorts)
                 [void]$ps.AddParameter("EnablePortScanning", $EnablePortScanning)
                 [void]$ps.AddParameter("EnableServiceDetection", $EnableServiceDetection)
-                [void]$ps.AddParameter("EnableVulnerabilityAssessment", $EnableVulnerabilityAssessment)
                 [void]$ps.AddParameter("MaxRetries", 12)
 
                 $allJobs.Add(@{ PS = $ps; Handle = $ps.BeginInvoke(); HostIP = $hostIP })
@@ -1759,7 +1701,7 @@ function Start-AdaptiveNetworkScan {
                         $allResults.Add(@{
                                 IPAddress = $job.HostIP; Hostname = $null; MACAddress = $null
                                 IsAlive = $false; Status = "JobError"; Errors = @($_.Exception.Message)
-                                OpenPorts = @(); Services = @(); Vulnerabilities = @(); ScanTime = 0
+                                OpenPorts = @(); Services = @(); ScanTime = 0
                             })
                     }
                     finally {
@@ -1807,18 +1749,10 @@ function Start-AdaptiveNetworkScan {
                 # Device has multiple IPs (same MAC, different IPs)
                 if ($macToIPs[$m].Count -gt 1) {
                     $r.MultipleIPs = $true
-                    $otherIPs = ($macToIPs[$m] | Where-Object { $_ -ne $ip }) -join ', '
-                    if ($r.Vulnerabilities -notcontains "INFO: Multiple IPs on same MAC ($m): $otherIPs") {
-                        $r.Vulnerabilities += "INFO: Device has multiple IPs. Same MAC ($m) also seen at: $otherIPs"
-                    }
                 }
                 # Multiple devices sharing the same IP (ARP collision / alias / conflict)
                 if ($ipToMACs[$ip].Count -gt 1) {
                     $r.DuplicateMAC = $true
-                    $otherMACs = ($ipToMACs[$ip] | Where-Object { $_ -ne $m }) -join ', '
-                    if ($r.Vulnerabilities -notcontains "WARNING: IP $ip shared by multiple MACs") {
-                        $r.Vulnerabilities += "WARNING: IP $ip shared by multiple MACs (possible ARP conflict). Other MACs: $otherMACs"
-                    }
                 }
             }
         }
@@ -1831,7 +1765,6 @@ function Start-AdaptiveNetworkScan {
         $Global:ScriptConfig.ScannedHosts = $HostList.Count
         $Global:ScriptConfig.LiveHosts = $liveHosts
         $Global:ScriptConfig.TotalOpenPorts = $totalOpenPorts
-        $Global:ScriptConfig.VulnerabilitiesFound = ($allResults | Where-Object { $_.Vulnerabilities } | ForEach-Object { $_.Vulnerabilities.Count } | Measure-Object -Sum).Sum
 
         Write-Log "Adaptive scan completed successfully!" -Level ([LogLevel]::INFO)
         Write-Log "  - Total time: $([math]::Round($totalElapsed.TotalMinutes, 1)) minutes" -Level ([LogLevel]::INFO)
@@ -1916,7 +1849,7 @@ function Get-SystemPerformanceTier {
 
 #endregion
 
-#region 6. REPORTING & OUTPUT
+#region 5. REPORTING & OUTPUT
 
 function Export-ScanResults {
     <#
@@ -1948,7 +1881,6 @@ function Export-ScanResults {
         $totalHosts = if ($Global:ScriptConfig.TotalHosts) { $Global:ScriptConfig.TotalHosts } else { $Results.Count }
         $liveHosts = if ($Global:ScriptConfig.LiveHosts) { $Global:ScriptConfig.LiveHosts } else { ($Results | Where-Object { $_.IsAlive }).Count }
         $totalOpenPorts = if ($Global:ScriptConfig.TotalOpenPorts) { $Global:ScriptConfig.TotalOpenPorts } else { ($Results | Where-Object { $_.OpenPorts } | ForEach-Object { $_.OpenPorts.Count } | Measure-Object -Sum).Sum }
-        $vulnerabilitiesFound = if ($Global:ScriptConfig.VulnerabilitiesFound) { $Global:ScriptConfig.VulnerabilitiesFound } else { ($Results | Where-Object { $_.Vulnerabilities } | ForEach-Object { $_.Vulnerabilities.Count } | Measure-Object -Sum).Sum }
         
         # Generate HTML report using proper PowerShell string building techniques
         $scanRange = if ($script:NetworkRange) { $script:NetworkRange } else { "Interactive Scan" }
@@ -1963,223 +1895,205 @@ function Export-ScanResults {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Enhanced Network Scan Report</title>
     <style>
-        body { 
-            font-family: Arial, sans-serif; 
-            margin: 20px; 
-            background: #f5f5f5; 
+        * { box-sizing: border-box; }
+        body {
+            font-family: Arial, sans-serif;
+            margin: 0;
+            padding: 4px;
+            background: #f5f5f5;
         }
-        .container { 
-            max-width: 1200px; 
-            margin: 0 auto; 
-            background: white; 
-            padding: 20px; 
-            border-radius: 8px; 
-            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        .container {
+            width: 100%;
+            max-width: 100%;
+            margin: 0;
+            background: white;
+            padding: 8px;
+            border-radius: 6px;
+            box-shadow: 0 1px 6px rgba(0,0,0,0.1);
         }
-        .header { 
-            text-align: center; 
-            background: #2c3e50; 
-            color: white; 
-            padding: 20px; 
-            margin: -20px -20px 20px -20px; 
-            border-radius: 8px 8px 0 0;
+        .header {
+            text-align: center;
+            background: #2c3e50;
+            color: white;
+            padding: 12px 8px;
+            margin: -8px -8px 8px -8px;
+            border-radius: 6px 6px 0 0;
         }
-        .stats { 
-            display: flex; 
-            justify-content: space-around; 
-            margin: 20px 0; 
+        .header h1 { margin: 0 0 4px 0; font-size: 1.4em; }
+        .header p { margin: 0; font-size: 0.85em; opacity: 0.9; }
+        .stats {
+            display: flex;
+            justify-content: center;
+            gap: 8px;
+            margin: 8px 0;
             flex-wrap: wrap;
         }
-        .stat-card { 
-            text-align: center; 
-            padding: 15px; 
-            background: #ecf0f1; 
-            border-radius: 5px; 
-            min-width: 120px;
-            margin: 5px;
+        .stat-card {
+            text-align: center;
+            padding: 8px 12px;
+            background: #ecf0f1;
+            border-radius: 5px;
+            flex: 1 1 auto;
+            min-width: 100px;
         }
-        .stat-number { 
-            font-size: 24px; 
-            font-weight: bold; 
-            color: #2c3e50; 
+        .stat-number {
+            font-size: 1.3em;
+            font-weight: bold;
+            color: #2c3e50;
         }
-        .stat-label { 
-            color: #666; 
-            margin-top: 5px; 
-            font-size: 12px;
+        .stat-label {
+            color: #666;
+            margin-top: 2px;
+            font-size: 0.75em;
         }
-        .controls { 
-            margin: 20px 0; 
+        .controls {
+            margin: 8px 0;
             text-align: center;
         }
-        .control-btn { 
-            background: #3498db; 
-            color: white; 
-            border: none; 
-            padding: 10px 15px; 
-            margin: 5px; 
-            border-radius: 4px; 
-            cursor: pointer; 
-            font-size: 14px;
-        }
-        .control-btn:hover { 
-            background: #2980b9; 
-        }
-        .table-container {
-            margin-top: 20px;
-            border-radius: 8px;
-            overflow: hidden;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
-        }
-        .table-header-box {
-            background: #34495e;
-            border-radius: 8px;
-            padding: 0;
-            margin: 0 0 15px 0;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-        }
-        .table-body-box {
-            background: white;
-            border: 1px solid #ddd;
-            border-radius: 8px;
-            max-height: 600px;
-            overflow-y: auto;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-        }
-        table { 
-            width: 100%; 
-            border-collapse: collapse; 
-            margin: 0;
-        }
-        .header-table {
-            margin: 0;
-            background: #34495e;
-        }
-        .body-table {
-            margin: 0;
-        }
-        th, td { 
-            padding: 12px; 
-            text-align: left; 
+        .control-btn {
+            background: #3498db;
+            color: white;
             border: none;
+            padding: 8px 12px;
+            margin: 3px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 13px;
         }
-        /* 8 columns: Status | IP | Hostname | MAC | Open Ports | Services | Vulnerabilities | Response Time */
-        .header-table th:nth-child(1), .body-table td:nth-child(1) { width: 7%; }
-        .header-table th:nth-child(2), .body-table td:nth-child(2) { width: 10%; }
-        .header-table th:nth-child(3), .body-table td:nth-child(3) { width: 14%; }
-        .header-table th:nth-child(4), .body-table td:nth-child(4) { width: 13%; }
-        .header-table th:nth-child(5), .body-table td:nth-child(5) { width: 14%; }
-        .header-table th:nth-child(6), .body-table td:nth-child(6) { width: 14%; }
-        .header-table th:nth-child(7), .body-table td:nth-child(7) { width: 20%; }
-        .header-table th:nth-child(8), .body-table td:nth-child(8) { width: 8%; }
-        th { 
-            background: #34495e; 
-            color: white; 
+        .control-btn:hover { background: #2980b9; }
+        .table-wrapper {
+            margin-top: 8px;
+            border: 1px solid #ddd;
+            border-radius: 6px;
+            overflow: hidden;
+            max-height: 74vh;
+            overflow-y: auto;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            table-layout: auto;
+        }
+        th, td {
+            padding: 6px 8px;
+            text-align: left;
+            border: none;
+            white-space: nowrap;
+        }
+        td { border-bottom: 1px solid #eee; }
+        td:nth-child(5), td:nth-child(6) { white-space: normal; word-break: break-word; }
+        th {
+            background: #34495e;
+            color: white;
             font-weight: bold;
-            border-bottom: 2px solid #2c3e50;
+            font-size: 0.85em;
+            position: sticky;
+            top: 0;
+            z-index: 2;
         }
-        td {
-            border-bottom: 1px solid #eee;
+        tr.filter-row th {
+            top: 30px;
+            z-index: 2;
+            padding: 3px 4px;
+            background: #3d566e;
         }
-        tbody tr:hover { 
-            background: #f8f9fa; 
+        tr.filter-row input {
+            width: 100%;
+            padding: 3px 5px;
+            border: 1px solid #7f8c8d;
+            border-radius: 3px;
+            font-size: 11px;
+            background: #ecf0f1;
+            color: #2c3e50;
+            outline: none;
         }
-        tbody tr:nth-child(even) {
-            background: #fafafa;
+        tr.filter-row input:focus {
+            border-color: #3498db;
+            background: #fff;
         }
-        tbody tr:nth-child(even):hover {
-            background: #f0f0f0;
+        tr.filter-row input::placeholder {
+            color: #95a5a6;
+            font-style: italic;
         }
-        .status-alive { 
-            background: #d4edda; 
-            color: #155724; 
-            padding: 4px 8px; 
-            border-radius: 4px; 
-            font-size: 12px;
+        tbody tr:hover { background: #f0f7ff; }
+        tbody tr:nth-child(even) { background: #fafafa; }
+        tbody tr:nth-child(even):hover { background: #e8f0fe; }
+        .status-alive {
+            background: #d4edda; color: #155724;
+            padding: 2px 6px; border-radius: 3px;
+            font-size: 11px; font-weight: bold;
+        }
+        .status-notresponding {
+            background: #f8d7da; color: #721c24;
+            padding: 2px 6px; border-radius: 3px;
+            font-size: 11px; font-weight: bold;
+        }
+        .status-unknown {
+            background: #fff3cd; color: #856404;
+            padding: 2px 6px; border-radius: 3px;
+            font-size: 11px; font-weight: bold;
+        }
+        .anomaly-section {
+            margin: 12px 0 8px 0;
+            border: 2px solid #e67e22;
+            border-radius: 6px;
+            overflow: hidden;
+        }
+        .anomaly-header {
+            background: #e67e22;
+            color: white;
+            padding: 8px 12px;
             font-weight: bold;
+            font-size: 0.95em;
         }
-        .status-notresponding { 
-            background: #f8d7da; 
-            color: #721c24; 
-            padding: 4px 8px; 
-            border-radius: 4px; 
-            font-size: 12px;
-            font-weight: bold;
+        .anomaly-body {
+            padding: 8px 12px;
+            background: #fef9f3;
         }
-        .status-unknown { 
-            background: #fff3cd; 
-            color: #856404; 
-            padding: 4px 8px; 
-            border-radius: 4px; 
-            font-size: 12px;
-            font-weight: bold;
+        .anomaly-body table { margin: 0; }
+        .anomaly-body th {
+            background: #d35400;
+            font-size: 0.8em;
+            padding: 5px 8px;
         }
-        .footer { 
-            text-align: center; 
-            margin-top: 30px; 
-            padding: 20px; 
-            background: #34495e; 
-            color: white; 
+        .anomaly-body td {
+            padding: 5px 8px;
+            font-size: 0.85em;
+            border-bottom: 1px solid #f0e0d0;
+        }
+        .footer {
+            text-align: center;
+            margin-top: 8px;
+            padding: 10px;
+            background: #34495e;
+            color: white;
             border-radius: 5px;
+            font-size: 0.8em;
         }
+        .footer p { margin: 2px 0; }
         @media (max-width: 768px) {
-            .stats { flex-direction: column; }
-            .stat-card { margin: 5px 0; }
-            .table-container { font-size: 11px; }
-            .table-body-box { max-height: 400px; }
-            th, td { padding: 6px 3px; }
-            .header-table th:nth-child(1), .body-table td:nth-child(1) { width: 8%; }
-            .header-table th:nth-child(2), .body-table td:nth-child(2) { width: 12%; }
-            .header-table th:nth-child(3), .body-table td:nth-child(3) { width: 15%; }
-            .header-table th:nth-child(4), .body-table td:nth-child(4) { width: 13%; }
-            .header-table th:nth-child(5), .body-table td:nth-child(5) { width: 13%; }
-            .header-table th:nth-child(6), .body-table td:nth-child(6) { width: 13%; }
-            .header-table th:nth-child(7), .body-table td:nth-child(7) { width: 18%; }
-            .header-table th:nth-child(8), .body-table td:nth-child(8) { width: 8%; }
+            .stats { flex-direction: column; gap: 4px; }
+            th, td { padding: 4px 3px; font-size: 11px; }
+            .table-wrapper { max-height: 55vh; }
         }
-
-        /* Print styles: ensure the entire table is visible and not clipped */
         @media print {
-            body, .container {
-                background: white !important;
-                box-shadow: none !important;
-            }
-            .table-container, .table-body-box {
-                max-height: none !important;
-                overflow: visible !important;
-                box-shadow: none !important;
-            }
-            .table-header-box {
-                box-shadow: none !important;
-            }
-            .controls, .footer {
-                display: none !important;
-            }
-            .container {
-                margin: 0 !important;
-                padding: 0 !important;
-                width: 100% !important;
-                max-width: 100% !important;
-            }
-            table {
-                page-break-inside: auto;
-            }
-            tr {
-                page-break-inside: avoid;
-                page-break-after: auto;
-            }
+            body, .container { background: white !important; box-shadow: none !important; margin: 0 !important; padding: 0 !important; }
+            .table-wrapper { max-height: none !important; overflow: visible !important; box-shadow: none !important; border: none !important; }
+            .controls, .footer, .filter-row { display: none !important; }
+            .container { width: 100% !important; max-width: 100% !important; }
+            table { page-break-inside: auto; }
+            tr { page-break-inside: avoid; }
             thead { display: table-header-group; }
-            tfoot { display: table-footer-group; }
         }
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <h1>🔍 Enhanced Network Scan Report</h1>
-            <p>Comprehensive network analysis and security assessment</p>
+            <h1>Enhanced Network Scan Report</h1>
+            <p>Network analysis &mdash; $scanRange</p>
         </div>
-        
+
         <div class="stats">
             <div class="stat-card">
                 <div class="stat-number">$scanRange</div>
@@ -2197,42 +2111,39 @@ function Export-ScanResults {
                 <div class="stat-number">$totalOpenPorts</div>
                 <div class="stat-label">Open Ports</div>
             </div>
-            <div class="stat-card">
-                <div class="stat-number">$vulnerabilitiesFound</div>
-                <div class="stat-label">Vulnerabilities</div>
-            </div>
         </div>
-        
+
         <div class="controls">
-            <button class="control-btn" onclick="exportToCSV()">📄 Export to CSV</button>
-            <button class="control-btn" onclick="filterLiveHosts()">🔍 Show Live Hosts</button>
-            <button class="control-btn" onclick="showAllHosts()">📋 Show All Hosts</button>
-            <button class="control-btn" onclick="window.print()">🖨️ Print Report</button>
+            <button class="control-btn" onclick="exportToCSV()">Export CSV</button>
+            <button class="control-btn" onclick="filterLiveHosts()">Show Live Hosts</button>
+            <button class="control-btn" onclick="showAllHosts()">Show All Hosts</button>
+            <button class="control-btn" onclick="clearFilters()">Clear Filters</button>
+            <button class="control-btn" onclick="window.print()">Print Report</button>
         </div>
-        
-        <div class="table-container">
-            <!-- Table Header Box -->
-            <div class="table-header-box">
-                <table class="header-table">
-                    <thead>
-                        <tr>
-                            <th>Status</th>
-                            <th>IP Address</th>
-                            <th>Hostname</th>
-                            <th>MAC Address</th>
-                            <th>Open Ports</th>
-                            <th>Services</th>
-                            <th>Vulnerabilities</th>
-                            <th>Response Time</th>
-                        </tr>
-                    </thead>
-                </table>
-            </div>
-            
-            <!-- Table Body Box -->
-            <div class="table-body-box">
-                <table class="body-table" id="resultsTable">
-                    <tbody>
+
+        <div class="table-wrapper">
+            <table id="resultsTable">
+                <thead>
+                    <tr>
+                        <th>Status</th>
+                        <th>IP Address</th>
+                        <th>Hostname</th>
+                        <th>MAC Address</th>
+                        <th>Open Ports</th>
+                        <th>Services</th>
+                        <th>Response Time</th>
+                    </tr>
+                    <tr class="filter-row">
+                        <th><input type="text" data-col="0" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="1" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="2" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="3" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="4" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="5" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="6" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                    </tr>
+                </thead>
+                <tbody>
 "@
 
         # Initialize StringBuilder for building the HTML content
@@ -2252,12 +2163,6 @@ function Export-ScanResults {
             else {
                 ''
             }
-            $vulnerabilitiesList = if ($result.Vulnerabilities -and $result.Vulnerabilities.Count -gt 0) {
-                ($result.Vulnerabilities -join ', ')
-            }
-            else {
-                ''
-            }
             $statusClass = switch ($result.Status) {
                 'Alive' { 'status-alive' }
                 'NotResponding' { 'status-notresponding' }
@@ -2271,7 +2176,7 @@ function Export-ScanResults {
             }
             # Only add rows with a valid IP and at least one other non-empty field
             $hasData = $result.IPAddress -and (
-                $openPortsList -or $servicesList -or $vulnerabilitiesList -or $latency -or $result.Status -or $result.MACAddress
+                $openPortsList -or $servicesList -or $latency -or $result.Status -or $result.MACAddress
             )
             if ($hasData) {
                 # Safely encode HTML entities to prevent XSS in the report
@@ -2281,11 +2186,10 @@ function Export-ScanResults {
                 $safeMAC = [System.Web.HttpUtility]::HtmlEncode($(if ($result.MACAddress) { $result.MACAddress } else { 'N/A' }))
                 $safeOpenPorts = [System.Web.HttpUtility]::HtmlEncode($(if ($openPortsList) { $openPortsList } else { 'None' }))
                 $safeServices = [System.Web.HttpUtility]::HtmlEncode($(if ($servicesList) { $servicesList } else { 'None' }))
-                $safeVulnerabilities = [System.Web.HttpUtility]::HtmlEncode($(if ($vulnerabilitiesList) { $vulnerabilitiesList } else { 'None' }))
                 $safeLatency = [System.Web.HttpUtility]::HtmlEncode($(if ($latency) { $latency } else { 'N/A' }))
                 # data-alive attribute used by filterLiveHosts JS
                 $isAliveAttr = if ($result.IsAlive) { 'true' } else { 'false' }
-                # Build table row — Status column is FIRST
+                # Build table row
                 $tableRow = @"
                         <tr data-alive="$isAliveAttr">
                             <td><span class="$statusClass">$safeStatus</span></td>
@@ -2294,7 +2198,6 @@ function Export-ScanResults {
                             <td>$safeMAC</td>
                             <td>$safeOpenPorts</td>
                             <td>$safeServices</td>
-                            <td>$safeVulnerabilities</td>
                             <td>$safeLatency</td>
                         </tr>
 "@
@@ -2302,68 +2205,131 @@ function Export-ScanResults {
             }
         }
         
-        # Close HTML structure and add JavaScript functionality
-        $htmlClosing = @"
-                    </tbody>
-                </table>
-            </div>
-        </div>
-    </div>
-        
-    <div class="footer">
-        <p>Report generated on: $currentDate</p>
-        <p>Powered by Enhanced Network Scanner v2.0</p>
-    </div>
-</div>
-    <style>
-        @media print {
-            .table-body-box {
-                max-height: none !important;
-                overflow: visible !important;
-                box-shadow: none !important;
-                border: none !important;
-            }
-            .container {
-                box-shadow: none !important;
-                background: white !important;
+        # Build the multi-IP / duplicate-MAC anomaly section
+        $macToIPs = @{}
+        $ipToMACs = @{}
+        foreach ($result in $sortedResults) {
+            if ($result.IsAlive -and $result.MACAddress) {
+                $m = $result.MACAddress.ToUpper()
+                $ip = $result.IPAddress
+                if (-not $macToIPs.ContainsKey($m)) { $macToIPs[$m] = [System.Collections.Generic.List[string]]::new() }
+                if (-not $ipToMACs.ContainsKey($ip)) { $ipToMACs[$ip] = [System.Collections.Generic.List[string]]::new() }
+                if ($ip -notin $macToIPs[$m]) { $macToIPs[$m].Add($ip) }
+                if ($m -notin $ipToMACs[$ip]) { $ipToMACs[$ip].Add($m) }
             }
         }
-    </style>
+        
+        $multiIPRows = New-Object System.Text.StringBuilder
+        foreach ($mac in ($macToIPs.Keys | Sort-Object)) {
+            if ($macToIPs[$mac].Count -gt 1) {
+                $safeMac = [System.Web.HttpUtility]::HtmlEncode($mac)
+                $safeIPs = [System.Web.HttpUtility]::HtmlEncode(($macToIPs[$mac] -join ', '))
+                [void]$multiIPRows.AppendLine("<tr><td>$safeMac</td><td>$safeIPs</td><td>Device with multiple IPs</td></tr>")
+            }
+        }
+        
+        $dupMACRows = New-Object System.Text.StringBuilder
+        foreach ($ip in ($ipToMACs.Keys | Sort-Object)) {
+            if ($ipToMACs[$ip].Count -gt 1) {
+                $safeIP = [System.Web.HttpUtility]::HtmlEncode($ip)
+                $safeMACs = [System.Web.HttpUtility]::HtmlEncode(($ipToMACs[$ip] -join ', '))
+                [void]$dupMACRows.AppendLine("<tr><td>$safeIP</td><td>$safeMACs</td><td>Possible ARP conflict</td></tr>")
+            }
+        }
+        
+        $hasAnomalies = ($multiIPRows.Length -gt 0) -or ($dupMACRows.Length -gt 0)
+        
+        # Close HTML structure and add anomaly section + JavaScript
+        $anomalyContent = ""
+        if ($hasAnomalies) {
+            $anomalyContent = @"
+        <div class="anomaly-section">
+            <div class="anomaly-header">Network Anomalies &mdash; Multi-IP Devices &amp; Duplicate MAC Addresses</div>
+            <div class="anomaly-body">
+"@
+            if ($multiIPRows.Length -gt 0) {
+                $anomalyContent += @"
+
+                <h4 style="margin:6px 0 4px 0;font-size:0.9em;">Devices with Multiple IPs (same MAC)</h4>
+                <table>
+                    <thead><tr><th>MAC Address</th><th>IP Addresses</th><th>Note</th></tr></thead>
+                    <tbody>$($multiIPRows.ToString())</tbody>
+                </table>
+"@
+            }
+            if ($dupMACRows.Length -gt 0) {
+                $anomalyContent += @"
+
+                <h4 style="margin:10px 0 4px 0;font-size:0.9em;">IPs with Multiple MACs (ARP anomaly)</h4>
+                <table>
+                    <thead><tr><th>IP Address</th><th>MAC Addresses</th><th>Note</th></tr></thead>
+                    <tbody>$($dupMACRows.ToString())</tbody>
+                </table>
+"@
+            }
+            $anomalyContent += @"
+
+            </div>
+        </div>
+"@
+        }
+        
+        $htmlClosing = @"
+                </tbody>
+            </table>
+        </div>
+
+        $anomalyContent
+
+        <div class="footer">
+            <p>Report generated on: $currentDate</p>
+            <p>Enhanced Network Scanner v2.0</p>
+        </div>
+    </div>
 
     <script>
+        // Real-time case-insensitive per-column filtering
+        function applyColumnFilters() {
+            var inputs = document.querySelectorAll('.filter-row input');
+            var filters = [];
+            inputs.forEach(function(input) {
+                filters.push(input.value.toLowerCase());
+            });
+            var rows = document.querySelectorAll('#resultsTable tbody tr');
+            rows.forEach(function(row) {
+                var cells = row.querySelectorAll('td');
+                var visible = true;
+                for (var i = 0; i < filters.length; i++) {
+                    if (filters[i] && cells[i]) {
+                        var text = (cells[i].textContent || '').toLowerCase();
+                        if (text.indexOf(filters[i]) === -1) {
+                            visible = false;
+                            break;
+                        }
+                    }
+                }
+                row.style.display = visible ? '' : 'none';
+            });
+        }
+        function clearFilters() {
+            document.querySelectorAll('.filter-row input').forEach(function(input) { input.value = ''; });
+            document.querySelectorAll('#resultsTable tbody tr').forEach(function(row) { row.style.display = ''; });
+        }
         function exportToCSV() {
-            // Get header from header table
-            const headerTable = document.querySelector('.header-table');
-            const headerRow = headerTable.querySelector('thead tr');
-            const headerCells = headerRow.querySelectorAll('th');
-            
-            // Get body rows from body table
-            const bodyTable = document.getElementById('resultsTable');
-            const bodyRows = bodyTable.querySelectorAll('tbody tr');
-            
-            let csvContent = '';
-            
-            // Add header row
-            const headerData = Array.from(headerCells).map(cell => {
-                let text = cell.textContent || '';
-                return '"' + text.replace(/"/g, '""') + '"';
-            }).join(',');
+            var ths = document.querySelectorAll('#resultsTable thead tr:first-child th');
+            var rows = document.querySelectorAll('#resultsTable tbody tr');
+            var csvContent = '';
+            var headerData = Array.from(ths).map(function(cell) { return '"' + (cell.textContent || '').replace(/"/g, '""') + '"'; }).join(',');
             csvContent += headerData + '\n';
-            
-            // Add body rows — only export currently visible rows
-            bodyRows.forEach(row => {
+            rows.forEach(function(row) {
                 if (row.style.display === 'none') return;
-                const cells = row.querySelectorAll('td');
-                const rowData = Array.from(cells).map(cell => {
-                    let text = cell.textContent || '';
-                    return '"' + text.replace(/"/g, '""') + '"';
-                }).join(',');
+                var cells = row.querySelectorAll('td');
+                var rowData = Array.from(cells).map(function(cell) { return '"' + (cell.textContent || '').replace(/"/g, '""') + '"'; }).join(',');
                 csvContent += rowData + '\n';
             });
-            
-            const blob = new Blob([csvContent], { type: 'text/csv' });
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
+            var blob = new Blob([csvContent], { type: 'text/csv' });
+            var url = window.URL.createObjectURL(blob);
+            var a = document.createElement('a');
             a.href = url;
             a.download = 'network_scan_' + new Date().toISOString().slice(0, 10) + '.csv';
             document.body.appendChild(a);
@@ -2371,35 +2337,15 @@ function Export-ScanResults {
             document.body.removeChild(a);
             window.URL.revokeObjectURL(url);
         }
-
         function filterLiveHosts() {
-            const bodyTable = document.getElementById('resultsTable');
-            const rows = bodyTable.querySelectorAll('tbody tr');
-            rows.forEach(row => {
-                // Rely on the data-alive attribute set server-side — no fragile text matching
+            clearFilters();
+            document.querySelectorAll('#resultsTable tbody tr').forEach(function(row) {
                 row.style.display = (row.getAttribute('data-alive') === 'true') ? '' : 'none';
             });
         }
-
         function showAllHosts() {
-            const bodyTable = document.getElementById('resultsTable');
-            const rows = bodyTable.querySelectorAll('tbody tr');
-            rows.forEach(row => {
-                row.style.display = '';
-            });
+            clearFilters();
         }
-
-        function toggleVulnDetails() {
-            const details = document.querySelectorAll('.vuln-details');
-            details.forEach(detail => {
-                detail.style.display = detail.style.display === 'none' ? 'block' : 'none';
-            });
-        }
-
-        // Initialize page
-        document.addEventListener('DOMContentLoaded', function() {
-            console.log('Enhanced Network Scanner Report loaded');
-        });
     </script>
 </body>
 </html>
@@ -2425,19 +2371,17 @@ function Export-ScanResults {
             else { 
                 'None' 
             }
-            $vulnerabilitiesList = if ($result.Vulnerabilities) { $result.Vulnerabilities -join ', ' } else { 'None' }
             
             $csvData.Add([PSCustomObject]@{
-                    Status          = if ($result.Status) { $result.Status } else { 'Unknown' }
-                    IPAddress       = $result.IPAddress
-                    Hostname        = if ($result.Hostname) { $result.Hostname } else { 'N/A' }
-                    MACAddress      = if ($result.MACAddress) { $result.MACAddress } else { 'N/A' }
-                    OpenPorts       = $openPortsList
-                    Services        = $servicesList
-                    Vulnerabilities = $vulnerabilitiesList
-                    Latency         = if ($null -ne $result.ResponseTime -and $result.ResponseTime -gt 0) { "$($result.ResponseTime) ms" } else { 'N/A' }
-                    MultipleIPs     = if ($result.MultipleIPs) { 'Yes' } else { 'No' }
-                    DuplicateMAC    = if ($result.DuplicateMAC) { 'Yes' } else { 'No' }
+                    Status       = if ($result.Status) { $result.Status } else { 'Unknown' }
+                    IPAddress    = $result.IPAddress
+                    Hostname     = if ($result.Hostname) { $result.Hostname } else { 'N/A' }
+                    MACAddress   = if ($result.MACAddress) { $result.MACAddress } else { 'N/A' }
+                    OpenPorts    = $openPortsList
+                    Services     = $servicesList
+                    Latency      = if ($null -ne $result.ResponseTime -and $result.ResponseTime -gt 0) { "$($result.ResponseTime) ms" } else { 'N/A' }
+                    MultipleIPs  = if ($result.MultipleIPs) { 'Yes' } else { 'No' }
+                    DuplicateMAC = if ($result.DuplicateMAC) { 'Yes' } else { 'No' }
                 })
         }
         
@@ -2503,7 +2447,7 @@ function Send-EmailNotification {
 
 #endregion
 
-#region 7. MAIN EXECUTION FLOW
+#region 6. MAIN EXECUTION FLOW
 
 function Initialize-ScanEnvironment {
     <#
@@ -2547,7 +2491,6 @@ function Initialize-ScanEnvironment {
         Write-Log "Output Path: $OutputPath" -Level ([LogLevel]::INFO)
         Write-Log "Port Scanning: $script:EnablePortScanning" -Level ([LogLevel]::INFO)
         Write-Log "Service Detection: $script:EnableServiceDetection" -Level ([LogLevel]::INFO)
-        Write-Log "Vulnerability Scanning: $script:EnableVulnScan" -Level ([LogLevel]::INFO)
         Write-Log "Discovery Method: $Discovery" -Level ([LogLevel]::INFO)
         Write-Log "Email Notifications: $EnableEmail" -Level ([LogLevel]::INFO)
         Write-Log "Memory Limit: $MemoryLimitMB MB" -Level ([LogLevel]::INFO)
@@ -2570,8 +2513,8 @@ function Start-NetworkScan {
         Write-Log "Starting network scan for range: $script:NetworkRange" -Level ([LogLevel]::INFO)
         
         # Use pre-generated host list if available, otherwise generate new one
-        if ($Global:GeneratedHostList) {
-            $hostList = $Global:GeneratedHostList
+        if ($script:GeneratedHostList) {
+            $hostList = $script:GeneratedHostList
             Write-Log "Using pre-generated host list: $($hostList.Count) hosts" -Level ([LogLevel]::INFO)
         }
         else {
@@ -2629,7 +2572,7 @@ function Start-NetworkScan {
         
         # Use adaptive scanning for better performance and resource utilization
         $discoveryMethod = [DiscoveryMethod]::$Discovery
-        $allResults = Start-AdaptiveNetworkScan -HostList $hostList -PortList $Ports -InitialThreadCount $MaxThreads -TimeoutMs $Timeout -DiscoveryMethod $discoveryMethod -EnablePortScanning $script:EnablePortScanning -EnableServiceDetection $script:EnableServiceDetection -EnableVulnerabilityAssessment $script:EnableVulnScan
+        $allResults = Start-AdaptiveNetworkScan -HostList $hostList -PortList $Ports -InitialThreadCount $MaxThreads -TimeoutMs $Timeout -DiscoveryMethod $discoveryMethod -EnablePortScanning $script:EnablePortScanning -EnableServiceDetection $script:EnableServiceDetection
         
         Write-Log "Network scan completed. Processing results..." -Level ([LogLevel]::INFO)
         
@@ -2659,18 +2602,19 @@ function Complete-ScanProcess {
         if ($EnableEmail -and $EmailTo -and $SMTPUsername) {
             $securePassword = Read-Host "Enter SMTP password" -AsSecureString
             
+            $safeScanRange = [System.Web.HttpUtility]::HtmlEncode($script:NetworkRange)
+            $safeReportFile = [System.Web.HttpUtility]::HtmlEncode($Global:ScriptConfig.ReportFile)
             $emailSubject = "Network Scan Report - $script:NetworkRange"
             $emailBody = @"
 <html>
 <body>
 <h2>Network Scan Completed</h2>
-<p><strong>Scan Range:</strong> $script:NetworkRange</p>
+<p><strong>Scan Range:</strong> $safeScanRange</p>
 <p><strong>Total Hosts:</strong> $($Global:ScriptConfig.TotalHosts)</p>
 <p><strong>Live Hosts:</strong> $($Global:ScriptConfig.LiveHosts)</p>
 <p><strong>Open Ports Found:</strong> $($Global:ScriptConfig.TotalOpenPorts)</p>
-<p><strong>Vulnerabilities Found:</strong> $($Global:ScriptConfig.VulnerabilitiesFound)</p>
-<p><strong>Report File:</strong> $($Global:ScriptConfig.ReportFile)</p>
-<p>Please open the attached HTML report for complete scan details including service information, banners, and vulnerability assessments.</p>
+<p><strong>Report File:</strong> $safeReportFile</p>
+<p>Please open the attached HTML report for complete scan details including service information and banners.</p>
 </body>
 </html>
 "@
@@ -2690,7 +2634,6 @@ function Complete-ScanProcess {
         Write-Host "Hosts Scanned: $($Global:ScriptConfig.ScannedHosts) / $($Global:ScriptConfig.TotalHosts)" -ForegroundColor Yellow
         Write-Host "Live Hosts: $($Global:ScriptConfig.LiveHosts)" -ForegroundColor Yellow
         Write-Host "Open Ports: $($Global:ScriptConfig.TotalOpenPorts)" -ForegroundColor Yellow
-        Write-Host "Vulnerabilities: $($Global:ScriptConfig.VulnerabilitiesFound)" -ForegroundColor Yellow
         Write-Host ""
         Write-Host "Report File:" -ForegroundColor Cyan
         Write-Host "  HTML: $($Global:ScriptConfig.ReportFile)" -ForegroundColor White
@@ -2702,7 +2645,6 @@ function Complete-ScanProcess {
         Write-Log "Hosts Scanned: $($Global:ScriptConfig.ScannedHosts)" -Level ([LogLevel]::INFO)
         Write-Log "Live Hosts: $($Global:ScriptConfig.LiveHosts)" -Level ([LogLevel]::INFO)
         Write-Log "Open Ports: $($Global:ScriptConfig.TotalOpenPorts)" -Level ([LogLevel]::INFO)
-        Write-Log "Vulnerabilities: $($Global:ScriptConfig.VulnerabilitiesFound)" -Level ([LogLevel]::INFO)
         
     }
     catch {
@@ -2725,7 +2667,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($NetworkRange) -or $Interactive.IsPresent) {
         $hostList = Initialize-InteractiveSession
         # Store the generated host list for later use
-        $Global:GeneratedHostList = $hostList
+        $script:GeneratedHostList = $hostList
     }
     
     # Initialize environment
