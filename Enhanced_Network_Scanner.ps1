@@ -132,8 +132,8 @@ param(
         161, 162, 500, 1723, 2049, 3000, 3128,
         4444, 4848, 5000, 5001, 6000, 6443,
         7001, 8000, 8008, 8009, 8161, 8180,
-        9000, 9200, 9300, 9418, 9999, 10000,
-        11211, 15672, 61616
+        9000, 9100, 9101, 9200, 9300, 9418, 9999, 10000,
+        11211, 15672, 37777, 61616
     ),
     
     [Parameter(HelpMessage = "Output directory path")]
@@ -258,6 +258,8 @@ $Global:ServicePorts = @{
     8888  = "Jupyter/HTTP"
     9000  = "PHP-FPM/SonarQube"
     9090  = "Prometheus/Cockpit"
+    9100  = "Printer/JetDirect"
+    9101  = "Bacula File Daemon"
     9200  = "Elasticsearch"
     9300  = "Elasticsearch Transport"
     9418  = "Git"
@@ -266,6 +268,7 @@ $Global:ServicePorts = @{
     11211 = "Memcached"
     15672 = "RabbitMQ Management"
     27017 = "MongoDB"
+    37777 = "Dahua DVR/NVR"
     61616 = "ActiveMQ"
 }
 
