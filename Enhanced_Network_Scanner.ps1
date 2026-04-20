@@ -101,6 +101,10 @@ param(
     [ValidateScript({ 
             if ([string]::IsNullOrEmpty($_)) { return $true }
             if ($_ -notmatch '^(\d{1,3}\.){3}\d{1,3}\/(\d{1,2})$') { return $false }
+            $octets = $_.Split('/')[0].Split('.')
+            foreach ($octet in $octets) {
+                if ([int]$octet -gt 255) { throw "IP octet value out of range (0-255): $octet" }
+            }
             $cidr = [int]$Matches[2]
             if ($cidr -lt 8 -or $cidr -gt 30) { throw "CIDR prefix must be between /8 and /30. Got: /$cidr" }
             return $true
@@ -784,13 +788,20 @@ function Initialize-InteractiveSession {
             $autoDetectedRange = Get-LocalNetworkRange
             $networkInput = Get-UserInput -Prompt "Enter network range to scan (CIDR notation)" -DefaultValue $autoDetectedRange
             
-            # Validate network range format
-            if ($networkInput -match '^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$') {
+            # Validate network range format (must be valid CIDR /8-/30 with octets 0-255)
+            $validRange = $false
+            if ($networkInput -match '^(\d{1,3}\.){3}\d{1,3}\/(\d{1,2})$') {
+                $cidr = [int]$Matches[2]
+                $octets = $networkInput.Split('/')[0].Split('.')
+                $validOctets = ($octets | Where-Object { [int]$_ -gt 255 }).Count -eq 0
+                $validRange = ($cidr -ge 8 -and $cidr -le 30 -and $validOctets)
+            }
+            if ($validRange) {
                 $script:NetworkRange = $networkInput
                 Write-Host "✓ Network range set to: $script:NetworkRange" -ForegroundColor Green
             }
             else {
-                Write-Host "✗ Invalid network range format. Using auto-detected: $autoDetectedRange" -ForegroundColor Red
+                Write-Host "✗ Invalid network range (must be valid CIDR /8-/30 with octets 0-255). Using auto-detected: $autoDetectedRange" -ForegroundColor Red
                 $script:NetworkRange = $autoDetectedRange
             }
         }
@@ -902,7 +913,11 @@ function Get-NetworkHosts {
         
         $hostBits = 32 - $cidr
         $hostCount = [Math]::Pow(2, $hostBits) - 2  # Exclude network and broadcast
-        
+
+        if ($hostCount -gt 65534) {
+            Write-Log "Large scan range: $hostCount hosts ($NetworkRange). This may take a very long time and use significant memory. Consider using a more specific CIDR range." -Level ([LogLevel]::WARNING)
+        }
+
         $hosts = [System.Collections.Generic.List[string]]::new()
         for ($i = 1; $i -le $hostCount; $i++) {
             $hostInt = $networkInt + $i
@@ -1071,19 +1086,19 @@ function Get-OptimalThreadCount {
         )
         $optimalThreads = [math]::Max($optimalThreads, $intelligentMinimum)
         
-        Write-Log "Dynamic thread calculation:" -Level ([LogLevel]::INFO)
-        Write-Log "  - System Tier: $systemTier (CPU: $logicalProcessors cores, Memory: ${freeMemoryMB}MB)" -Level ([LogLevel]::INFO)
-        Write-Log "  - CPU-based threads: $cpuBasedThreads (multiplier: $coreMultiplier)" -Level ([LogLevel]::INFO)
-        Write-Log "  - Memory-based threads: $memoryBasedThreads" -Level ([LogLevel]::INFO)
-        Write-Log "  - Target-based threads: $targetBasedThreads (ratio: $targetRatio for $TotalTargets targets)" -Level ([LogLevel]::INFO)
-        Write-Log "  - System capacity limit: $maxThreadLimit" -Level ([LogLevel]::INFO)
-        Write-Log "  - Tier multiplier: $tierMultiplier" -Level ([LogLevel]::INFO)
-        Write-Log "  - Final optimized threads: $optimalThreads" -Level ([LogLevel]::INFO)
+        Write-Log "Dynamic thread calculation:" -Level ([LogLevel]::DEBUG)
+        Write-Log "  - System Tier: $systemTier (CPU: $logicalProcessors cores, Memory: ${freeMemoryMB}MB)" -Level ([LogLevel]::DEBUG)
+        Write-Log "  - CPU-based threads: $cpuBasedThreads (multiplier: $coreMultiplier)" -Level ([LogLevel]::DEBUG)
+        Write-Log "  - Memory-based threads: $memoryBasedThreads" -Level ([LogLevel]::DEBUG)
+        Write-Log "  - Target-based threads: $targetBasedThreads (ratio: $targetRatio for $TotalTargets targets)" -Level ([LogLevel]::DEBUG)
+        Write-Log "  - System capacity limit: $maxThreadLimit" -Level ([LogLevel]::DEBUG)
+        Write-Log "  - Tier multiplier: $tierMultiplier" -Level ([LogLevel]::DEBUG)
+        Write-Log "  - Final optimized threads: $optimalThreads" -Level ([LogLevel]::DEBUG)
         
         # Performance prediction
         $estimatedTimePerHost = if ($optimalThreads -gt 100) { 2 } elseif ($optimalThreads -gt 50) { 3 } else { 5 }
         $estimatedTotalMinutes = [math]::Round(($TotalTargets * $estimatedTimePerHost) / ($optimalThreads * 60), 1)
-        Write-Log "  - Estimated scan time: $estimatedTotalMinutes minutes" -Level ([LogLevel]::INFO)
+        Write-Log "  - Estimated scan time: $estimatedTotalMinutes minutes" -Level ([LogLevel]::DEBUG)
         
         return $optimalThreads
     }
@@ -1228,6 +1243,7 @@ function Start-ResourceMonitor {
     
     # Initial wait completion action — references $script: variables
     $initialWaitAction = {
+        if (-not $script:resourceMonitoringActive) { return }  # Scan ended before initial wait completed
         Write-Log "Resource monitor: Initial wait completed, starting periodic monitoring" -Level ([LogLevel]::INFO)
         $script:initialWaitCompleted = $true
         
@@ -1236,13 +1252,13 @@ function Start-ResourceMonitor {
         $script:resourceTimer.Interval = $script:monitorIntervalSeconds * 1000
         $script:resourceTimer.AutoReset = $true
         
-        # Register the main monitoring action
-        Register-ObjectEvent -InputObject $script:resourceTimer -EventName Elapsed -Action $script:monitoringActionBlock | Out-Null
+        # Register the main monitoring action and store the subscriber reference
+        $script:resourceTimerSubscriber = Register-ObjectEvent -InputObject $script:resourceTimer -EventName Elapsed -Action $script:monitoringActionBlock
         $script:resourceTimer.Start()
     }
     
-    # Register and start the initial wait timer
-    Register-ObjectEvent -InputObject $script:initialWaitTimer -EventName Elapsed -Action $initialWaitAction | Out-Null
+    # Register and start the initial wait timer, storing the subscriber reference
+    $script:initialWaitSubscriber = Register-ObjectEvent -InputObject $script:initialWaitTimer -EventName Elapsed -Action $initialWaitAction
     $script:initialWaitTimer.Start()
     
     Write-Log "Resource monitor started successfully - monitoring every ${IntervalSeconds} seconds after ${InitialWaitSeconds}s initial wait" -Level ([LogLevel]::INFO)
@@ -1274,8 +1290,15 @@ function Stop-ResourceMonitor {
             $script:initialWaitTimer = $null
         }
         
-        # Cleanup any registered events
-        Get-EventSubscriber | Where-Object { $_.SourceObject -is [System.Timers.Timer] } | Unregister-Event -ErrorAction SilentlyContinue
+        # Unregister only the event subscribers created by this monitor
+        if ($script:resourceTimerSubscriber) {
+            Unregister-Event -SourceIdentifier $script:resourceTimerSubscriber.Name -ErrorAction SilentlyContinue
+            $script:resourceTimerSubscriber = $null
+        }
+        if ($script:initialWaitSubscriber) {
+            Unregister-Event -SourceIdentifier $script:initialWaitSubscriber.Name -ErrorAction SilentlyContinue
+            $script:initialWaitSubscriber = $null
+        }
         
         Write-Log "Resource monitor stopped" -Level ([LogLevel]::INFO)
     }
@@ -1461,16 +1484,31 @@ function Start-AdaptiveNetworkScan {
                     }
                 }
                 catch { }
-                # 2. NetBIOS name lookup via nbtstat
+                # 2. NetBIOS name lookup via nbtstat with 3-second timeout
                 try {
-                    $nbt = nbtstat -A $IP 2>$null
-                    if ($nbt) {
-                        $nameLine = $nbt | Select-String -Pattern '<00>\s+UNIQUE' | Select-Object -First 1
-                        if ($nameLine) {
-                            $parts = ($nameLine -split '\s+') | Where-Object { $_ -ne '' }
-                            if ($parts.Count -gt 0) { return $parts[0].Trim() }
+                    $proc = New-Object System.Diagnostics.Process
+                    $proc.StartInfo = New-Object System.Diagnostics.ProcessStartInfo
+                    $proc.StartInfo.FileName = 'nbtstat'
+                    $proc.StartInfo.Arguments = "-A $IP"
+                    $proc.StartInfo.UseShellExecute = $false
+                    $proc.StartInfo.RedirectStandardOutput = $true
+                    $proc.StartInfo.CreateNoWindow = $true
+                    [void]$proc.Start()
+                    if ($proc.WaitForExit(3000)) {
+                        $nbtOut = $proc.StandardOutput.ReadToEnd()
+                        if ($nbtOut) {
+                            $nameLine = ($nbtOut -split "`n") | Select-String -Pattern '<00>\s+UNIQUE' | Select-Object -First 1
+                            if ($nameLine) {
+                                $parts = ($nameLine -split '\s+') | Where-Object { $_ -ne '' }
+                                if ($parts.Count -gt 0) {
+                                    try { $proc.Dispose() } catch {}
+                                    return $parts[0].Trim()
+                                }
+                            }
                         }
                     }
+                    else { try { $proc.Kill() } catch {} }
+                    try { $proc.Dispose() } catch {}
                 }
                 catch { }
                 return $null
@@ -1553,17 +1591,23 @@ function Start-AdaptiveNetworkScan {
 
                 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
-                # ---- Discovery phase: ICMP primary, TCP + UDP fallbacks ----
-                $discoveryResult = Test-ICMPWithRetry -IP $IPAddress -Timeout $TimeoutMs -Retries $MaxRetries
+                # ---- Discovery phase: method-controlled (ICMP / TCP / Both / Aggressive) ----
+                $discoveryResult = @{ IsAlive = $false; ResponseTime = 0; Method = "None" }
+                $dm = "$DiscoveryMethod"  # Stringify enum for cross-runspace safety
 
-                if (-not $discoveryResult.IsAlive) {
-                    # Fallback 1: TCP probe to a set of very common ports
+                # ICMP: run unless TCP-only mode
+                if ($dm -ne 'TCP') {
+                    $discoveryResult = Test-ICMPWithRetry -IP $IPAddress -Timeout $TimeoutMs -Retries $MaxRetries
+                }
+
+                # TCP probe: run if ICMP failed AND method allows TCP
+                if (-not $discoveryResult.IsAlive -and $dm -in @('TCP', 'Both', 'Aggressive')) {
                     $tcpProbePorts = @(80, 443, 22, 445, 135, 139, 3389, 8080, 53, 25)
                     $discoveryResult = Test-TCPProbe -IP $IPAddress -Timeout ([math]::Min($TimeoutMs, 1000)) -Retries ([math]::Min($MaxRetries, 3)) -ProbePorts $tcpProbePorts
                 }
 
-                if (-not $discoveryResult.IsAlive) {
-                    # Fallback 2: UDP DNS probe
+                # UDP probe: Aggressive mode only
+                if (-not $discoveryResult.IsAlive -and $dm -eq 'Aggressive') {
                     $discoveryResult = Test-UDPProbe -IP $IPAddress -Timeout ([math]::Min($TimeoutMs, 1000))
                 }
 
@@ -1681,7 +1725,7 @@ function Start-AdaptiveNetworkScan {
                 [void]$ps.AddParameter("ServicePorts", $Global:ServicePorts)
                 [void]$ps.AddParameter("EnablePortScanning", $EnablePortScanning)
                 [void]$ps.AddParameter("EnableServiceDetection", $EnableServiceDetection)
-                [void]$ps.AddParameter("MaxRetries", 12)
+                [void]$ps.AddParameter("MaxRetries", 3)
 
                 $allJobs.Add(@{ PS = $ps; Handle = $ps.BeginInvoke(); HostIP = $hostIP })
             }
@@ -2085,6 +2129,7 @@ function Export-ScanResults {
             tr { page-break-inside: avoid; }
             thead { display: table-header-group; }
         }
+        .col-hidden { display: none; }
     </style>
 </head>
 <body>
@@ -2132,6 +2177,8 @@ function Export-ScanResults {
                         <th>Open Ports</th>
                         <th>Services</th>
                         <th>Response Time</th>
+                        <th class="col-hidden">Multiple IPs</th>
+                        <th class="col-hidden">Duplicate MAC</th>
                     </tr>
                     <tr class="filter-row">
                         <th><input type="text" data-col="0" placeholder="Filter..." oninput="applyColumnFilters()"></th>
@@ -2141,6 +2188,8 @@ function Export-ScanResults {
                         <th><input type="text" data-col="4" placeholder="Filter..." oninput="applyColumnFilters()"></th>
                         <th><input type="text" data-col="5" placeholder="Filter..." oninput="applyColumnFilters()"></th>
                         <th><input type="text" data-col="6" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th class="col-hidden"><input type="text" data-col="7" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th class="col-hidden"><input type="text" data-col="8" placeholder="Filter..." oninput="applyColumnFilters()"></th>
                     </tr>
                 </thead>
                 <tbody>
@@ -2189,6 +2238,8 @@ function Export-ScanResults {
                 $safeLatency = [System.Web.HttpUtility]::HtmlEncode($(if ($latency) { $latency } else { 'N/A' }))
                 # data-alive attribute used by filterLiveHosts JS
                 $isAliveAttr = if ($result.IsAlive) { 'true' } else { 'false' }
+                $safeMultipleIPs = [System.Web.HttpUtility]::HtmlEncode($(if ($result.MultipleIPs) { 'Yes' } else { 'No' }))
+                $safeDuplicateMAC = [System.Web.HttpUtility]::HtmlEncode($(if ($result.DuplicateMAC) { 'Yes' } else { 'No' }))
                 # Build table row
                 $tableRow = @"
                         <tr data-alive="$isAliveAttr">
@@ -2199,6 +2250,8 @@ function Export-ScanResults {
                             <td>$safeOpenPorts</td>
                             <td>$safeServices</td>
                             <td>$safeLatency</td>
+                            <td class="col-hidden">$safeMultipleIPs</td>
+                            <td class="col-hidden">$safeDuplicateMAC</td>
                         </tr>
 "@
                 [void]$html.AppendLine($tableRow)
