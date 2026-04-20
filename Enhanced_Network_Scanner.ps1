@@ -2675,6 +2675,22 @@ function Complete-ScanProcess {
             Send-EmailNotification -ToEmail $EmailTo -Subject $emailSubject -Body $emailBody -Username $SMTPUsername -SecurePassword $securePassword -SMTPServer $SMTPServer
         }
         
+        # Detect network anomalies from scan results
+        $macToIPsReport = @{}
+        $ipToMACsReport = @{}
+        foreach ($r in $ScanResults) {
+            if ($r.IsAlive -and $r.MACAddress) {
+                $m = $r.MACAddress.ToUpper()
+                $ip = $r.IPAddress
+                if (-not $macToIPsReport.ContainsKey($m)) { $macToIPsReport[$m] = [System.Collections.Generic.List[string]]::new() }
+                if (-not $ipToMACsReport.ContainsKey($ip)) { $ipToMACsReport[$ip] = [System.Collections.Generic.List[string]]::new() }
+                if ($ip -notin $macToIPsReport[$m]) { $macToIPsReport[$m].Add($ip) }
+                if ($m -notin $ipToMACsReport[$ip]) { $ipToMACsReport[$ip].Add($m) }
+            }
+        }
+        $multiIPDevices = @($macToIPsReport.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 })
+        $duplicateIPHosts = @($ipToMACsReport.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 })
+
         # Final summary
         $endTime = Get-Date
         $totalDuration = $endTime - $Global:ScriptConfig.StartTime
@@ -2687,6 +2703,43 @@ function Complete-ScanProcess {
         Write-Host "Hosts Scanned: $($Global:ScriptConfig.ScannedHosts) / $($Global:ScriptConfig.TotalHosts)" -ForegroundColor Yellow
         Write-Host "Live Hosts: $($Global:ScriptConfig.LiveHosts)" -ForegroundColor Yellow
         Write-Host "Open Ports: $($Global:ScriptConfig.TotalOpenPorts)" -ForegroundColor Yellow
+
+        # Report network anomalies to the console
+        if ($multiIPDevices.Count -gt 0 -or $duplicateIPHosts.Count -gt 0) {
+            Write-Host ""
+            Write-Host "================================================================================================" -ForegroundColor Red
+            Write-Host "                                  NETWORK ANOMALIES DETECTED" -ForegroundColor White
+            Write-Host "================================================================================================" -ForegroundColor Red
+
+            if ($multiIPDevices.Count -gt 0) {
+                Write-Host ""
+                Write-Host "  Devices with Multiple IP Addresses ($($multiIPDevices.Count) found):" -ForegroundColor Yellow
+                Write-Host "  (Same MAC address seen responding from more than one IP)" -ForegroundColor Gray
+                foreach ($entry in ($multiIPDevices | Sort-Object Name)) {
+                    Write-Host "    MAC $($entry.Name)  ->  $($entry.Value -join ', ')" -ForegroundColor White
+                    Write-Log "ANOMALY [Multi-IP] MAC $($entry.Name) => $($entry.Value -join ', ')" -Level ([LogLevel]::WARNING)
+                }
+            }
+
+            if ($duplicateIPHosts.Count -gt 0) {
+                Write-Host ""
+                Write-Host "  IP Addresses with Multiple MAC Addresses ($($duplicateIPHosts.Count) found):" -ForegroundColor Yellow
+                Write-Host "  (Possible IP conflict, ARP spoofing, or NIC teaming)" -ForegroundColor Gray
+                foreach ($entry in ($duplicateIPHosts | Sort-Object Name)) {
+                    Write-Host "    IP $($entry.Name)  ->  $($entry.Value -join ', ')" -ForegroundColor White
+                    Write-Log "ANOMALY [Duplicate-IP] IP $($entry.Name) => $($entry.Value -join ', ')" -Level ([LogLevel]::WARNING)
+                }
+            }
+
+            Write-Host ""
+            Write-Host "  See the HTML report's 'Network Anomalies' section for full details." -ForegroundColor Cyan
+            Write-Host "================================================================================================" -ForegroundColor Red
+        }
+        else {
+            Write-Host "Network Anomalies: None detected" -ForegroundColor Green
+            Write-Log "No network anomalies (duplicate IPs or multi-IP devices) detected." -Level ([LogLevel]::INFO)
+        }
+
         Write-Host ""
         Write-Host "Report File:" -ForegroundColor Cyan
         Write-Host "  HTML: $($Global:ScriptConfig.ReportFile)" -ForegroundColor White
@@ -2698,6 +2751,8 @@ function Complete-ScanProcess {
         Write-Log "Hosts Scanned: $($Global:ScriptConfig.ScannedHosts)" -Level ([LogLevel]::INFO)
         Write-Log "Live Hosts: $($Global:ScriptConfig.LiveHosts)" -Level ([LogLevel]::INFO)
         Write-Log "Open Ports: $($Global:ScriptConfig.TotalOpenPorts)" -Level ([LogLevel]::INFO)
+        Write-Log "Multi-IP Devices: $($multiIPDevices.Count)" -Level ([LogLevel]::INFO)
+        Write-Log "Duplicate IP Hosts: $($duplicateIPHosts.Count)" -Level ([LogLevel]::INFO)
         
     }
     catch {
