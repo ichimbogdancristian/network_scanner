@@ -298,6 +298,101 @@ enum LogLevel {
     DEBUG
 }
 
+function Normalize-MACAddress {
+    <#
+    .SYNOPSIS
+        Normalize MAC addresses to uppercase colon-separated format
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [AllowNull()]
+        [string]$MACAddress
+    )
+
+    if ([string]::IsNullOrWhiteSpace($MACAddress)) {
+        return $null
+    }
+
+    $clean = ($MACAddress.Trim() -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+    if ($clean.Length -ne 12) {
+        return $null
+    }
+
+    $pairs = for ($i = 0; $i -lt $clean.Length; $i += 2) {
+        $clean.Substring($i, 2)
+    }
+
+    return ($pairs -join ':')
+}
+
+function Get-NetworkAnomalySummary {
+    <#
+    .SYNOPSIS
+        Build reusable MAC/IP anomaly maps from scan results
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [array]$Results
+    )
+
+    $macToIPs = [ordered]@{}
+    $ipToMACs = [ordered]@{}
+
+    foreach ($result in $Results) {
+        if (-not $result) {
+            continue
+        }
+
+        $ipAddress = $result.IPAddress
+        if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+            continue
+        }
+
+        $normalizedMacs = @()
+        if ($result.ObservedMACs) {
+            $normalizedMacs = @(
+                $result.ObservedMACs |
+                    ForEach-Object { Normalize-MACAddress -MACAddress $_ } |
+                    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                    Sort-Object -Unique
+            )
+        }
+        elseif ($result.MACAddress) {
+            $normalized = Normalize-MACAddress -MACAddress $result.MACAddress
+            if ($normalized) {
+                $normalizedMacs = @($normalized)
+            }
+        }
+
+        if (-not $ipToMACs.Contains($ipAddress)) {
+            $ipToMACs[$ipAddress] = [System.Collections.Generic.List[string]]::new()
+        }
+
+        foreach ($mac in $normalizedMacs) {
+            if (-not $macToIPs.Contains($mac)) {
+                $macToIPs[$mac] = [System.Collections.Generic.List[string]]::new()
+            }
+
+            if ($ipAddress -notin $macToIPs[$mac]) {
+                $macToIPs[$mac].Add($ipAddress)
+            }
+
+            if ($mac -notin $ipToMACs[$ipAddress]) {
+                $ipToMACs[$ipAddress].Add($mac)
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        MacToIPs         = $macToIPs
+        IPToMACs         = $ipToMACs
+        MultiIPDevices   = @($macToIPs.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 } | Sort-Object Key)
+        DuplicateIPHosts = @($ipToMACs.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 } | Sort-Object Key)
+    }
+}
+
 #endregion
 
 
@@ -1461,19 +1556,51 @@ function Start-AdaptiveNetworkScan {
                 return @{ IsAlive = $false; ResponseTime = 0; Method = "UDP" }
             }
 
-            # --- ARP table lookup ---
-            function Get-MACFromARP {
+            function Normalize-MACAddress {
+                param($MACAddress)
+                if ([string]::IsNullOrWhiteSpace($MACAddress)) { return $null }
+                $clean = ($MACAddress.Trim() -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+                if ($clean.Length -ne 12) { return $null }
+                $pairs = for ($i = 0; $i -lt $clean.Length; $i += 2) { $clean.Substring($i, 2) }
+                return ($pairs -join ':')
+            }
+
+            # --- ARP / neighbor cache lookup (can return multiple observed MACs for one IP) ---
+            function Get-MACObservations {
                 param($IP)
+
+                $observedMacs = [System.Collections.Generic.List[string]]::new()
+
+                function Add-ObservedMac {
+                    param($CandidateMAC)
+                    $normalized = Normalize-MACAddress -MACAddress $CandidateMAC
+                    if ($normalized -and $normalized -notin $observedMacs) {
+                        $observedMacs.Add($normalized)
+                    }
+                }
+
                 try {
-                    $arpLines = arp -a 2>$null | Select-String -Pattern ("\s" + [regex]::Escape($IP) + "\s")
-                    foreach ($line in $arpLines) {
-                        if ($line -match '([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}') {
-                            return $matches[0].Replace('-', ':').ToUpper()
+                    if (Get-Command -Name Get-NetNeighbor -ErrorAction SilentlyContinue) {
+                        $neighbors = Get-NetNeighbor -AddressFamily IPv4 -IPAddress $IP -ErrorAction SilentlyContinue |
+                            Where-Object { $_.LinkLayerAddress -and $_.State -notin @('Unreachable', 'Incomplete') }
+                        foreach ($neighbor in $neighbors) {
+                            Add-ObservedMac -CandidateMAC $neighbor.LinkLayerAddress
                         }
                     }
                 }
                 catch { }
-                return $null
+
+                try {
+                    $arpLines = arp -a 2>$null | Select-String -Pattern ("^\s*" + [regex]::Escape($IP) + "\s+")
+                    foreach ($line in @($arpLines)) {
+                        if ($line -match '([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}') {
+                            Add-ObservedMac -CandidateMAC $matches[0]
+                        }
+                    }
+                }
+                catch { }
+
+                return $observedMacs.ToArray()
             }
 
             # --- Hostname resolution: DNS first, then NetBIOS fallback ---
@@ -1584,6 +1711,7 @@ function Start-AdaptiveNetworkScan {
                     ResponseTime    = 0
                     OpenPorts       = @()
                     Services        = @()
+                    ObservedMACs     = @()
                     ScanTime        = 0
                     Errors          = @()
                     Status          = "Not Responding"
@@ -1625,14 +1753,36 @@ function Start-AdaptiveNetworkScan {
                     $result.Hostname = Resolve-HostName -IP $IPAddress
 
                     # ---- MAC address (ARP) ----
-                    # Force an ARP entry by sending a quick ping if ARP table misses
-                    $mac = Get-MACFromARP -IP $IPAddress
-                    if (-not $mac) {
-                        try { (New-Object System.Net.NetworkInformation.Ping).Send($IPAddress, 200) | Out-Null } catch {}
-                        Start-Sleep -Milliseconds 50
-                        $mac = Get-MACFromARP -IP $IPAddress
+                    $macObservations = [System.Collections.Generic.List[string]]::new()
+
+                    function Add-MACObservations {
+                        param([string[]]$CandidateMACs)
+                        foreach ($candidate in @($CandidateMACs)) {
+                            $normalized = Normalize-MACAddress -MACAddress $candidate
+                            if ($normalized -and $normalized -notin $macObservations) {
+                                $macObservations.Add($normalized)
+                            }
+                        }
                     }
-                    $result.MACAddress = $mac
+
+                    Add-MACObservations -CandidateMACs (Get-MACObservations -IP $IPAddress)
+
+                    # Force neighbor table updates if nothing has been learned yet
+                    if ($macObservations.Count -eq 0) {
+                        $arpPing = $null
+                        try {
+                            $arpPing = New-Object System.Net.NetworkInformation.Ping
+                            $arpPing.Send($IPAddress, 200) | Out-Null
+                        }
+                        catch { }
+                        finally {
+                            if ($arpPing) { $arpPing.Dispose() }
+                        }
+                        Start-Sleep -Milliseconds 50
+                        Add-MACObservations -CandidateMACs (Get-MACObservations -IP $IPAddress)
+                    }
+                    $result.ObservedMACs = $macObservations.ToArray()
+                    $result.MACAddress = if ($macObservations.Count -gt 0) { $macObservations[0] } else { $null }
 
                     # ---- Port scanning ----
                     if ($EnablePortScanning) {
@@ -1680,6 +1830,14 @@ function Start-AdaptiveNetworkScan {
                                 $result.Services += $serviceInfo
                             }
                         }
+                    }
+
+                    # Re-sample after the scan to catch duplicate-IP conflicts that change ARP ownership over time.
+                    Start-Sleep -Milliseconds 50
+                    Add-MACObservations -CandidateMACs (Get-MACObservations -IP $IPAddress)
+                    $result.ObservedMACs = $macObservations.ToArray()
+                    if (-not $result.MACAddress -and $macObservations.Count -gt 0) {
+                        $result.MACAddress = $macObservations[0]
                     }
                 }
 
@@ -1775,32 +1933,43 @@ function Start-AdaptiveNetworkScan {
         # -----------------------------------------------------------------------
         # Post-scan: detect devices with multiple IPs and same-IP multiple MACs
         # -----------------------------------------------------------------------
-        $macToIPs = @{}   # MAC -> list of IPs (detect multi-IP devices)
-        $ipToMACs = @{}   # IP  -> list of MACs (detect duplicate IPs / ARP anomalies)
+        $anomalySummary = Get-NetworkAnomalySummary -Results $allResults
 
         foreach ($r in $allResults) {
-            if ($r.IsAlive -and $r.MACAddress) {
-                $m = $r.MACAddress.ToUpper()
-                $ip = $r.IPAddress
-                if (-not $macToIPs.ContainsKey($m)) { $macToIPs[$m] = [System.Collections.Generic.List[string]]::new() }
-                if (-not $ipToMACs.ContainsKey($ip)) { $ipToMACs[$ip] = [System.Collections.Generic.List[string]]::new() }
-                if ($ip -notin $macToIPs[$m]) { $macToIPs[$m].Add($ip) }
-                if ($m -notin $ipToMACs[$ip]) { $ipToMACs[$ip].Add($m) }
-            }
-        }
+            if ($r.IsAlive) {
+                $observedMacs = @()
+                if ($r.ObservedMACs) {
+                    $observedMacs = @(
+                        $r.ObservedMACs |
+                            ForEach-Object { Normalize-MACAddress -MACAddress $_ } |
+                            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                            Sort-Object -Unique
+                    )
+                }
+                elseif ($r.MACAddress) {
+                    $normalized = Normalize-MACAddress -MACAddress $r.MACAddress
+                    if ($normalized) {
+                        $observedMacs = @($normalized)
+                    }
+                }
 
-        foreach ($r in $allResults) {
-            if ($r.IsAlive -and $r.MACAddress) {
-                $m = $r.MACAddress.ToUpper()
-                $ip = $r.IPAddress
-                # Device has multiple IPs (same MAC, different IPs)
-                if ($macToIPs[$m].Count -gt 1) {
-                    $r.MultipleIPs = $true
+                if (-not $r.MACAddress -and $observedMacs.Count -gt 0) {
+                    $r.MACAddress = $observedMacs[0]
                 }
-                # Multiple devices sharing the same IP (ARP collision / alias / conflict)
-                if ($ipToMACs[$ip].Count -gt 1) {
-                    $r.DuplicateMAC = $true
+
+                $r.MultipleIPs = $false
+                foreach ($mac in $observedMacs) {
+                    if ($anomalySummary.MacToIPs.Contains($mac) -and $anomalySummary.MacToIPs[$mac].Count -gt 1) {
+                        $r.MultipleIPs = $true
+                        break
+                    }
                 }
+
+                $r.DuplicateMAC = (
+                    -not [string]::IsNullOrWhiteSpace($r.IPAddress) -and
+                    $anomalySummary.IPToMACs.Contains($r.IPAddress) -and
+                    $anomalySummary.IPToMACs[$r.IPAddress].Count -gt 1
+                )
             }
         }
 
@@ -2262,35 +2431,20 @@ function Export-ScanResults {
         }
         
         # Build the multi-IP / duplicate-MAC anomaly section
-        $macToIPs = @{}
-        $ipToMACs = @{}
-        foreach ($result in $sortedResults) {
-            if ($result.IsAlive -and $result.MACAddress) {
-                $m = $result.MACAddress.ToUpper()
-                $ip = $result.IPAddress
-                if (-not $macToIPs.ContainsKey($m)) { $macToIPs[$m] = [System.Collections.Generic.List[string]]::new() }
-                if (-not $ipToMACs.ContainsKey($ip)) { $ipToMACs[$ip] = [System.Collections.Generic.List[string]]::new() }
-                if ($ip -notin $macToIPs[$m]) { $macToIPs[$m].Add($ip) }
-                if ($m -notin $ipToMACs[$ip]) { $ipToMACs[$ip].Add($m) }
-            }
-        }
+        $anomalySummary = Get-NetworkAnomalySummary -Results $sortedResults
         
         $multiIPRows = New-Object System.Text.StringBuilder
-        foreach ($mac in ($macToIPs.Keys | Sort-Object)) {
-            if ($macToIPs[$mac].Count -gt 1) {
-                $safeMac = [System.Web.HttpUtility]::HtmlEncode($mac)
-                $safeIPs = [System.Web.HttpUtility]::HtmlEncode(($macToIPs[$mac] -join ', '))
-                [void]$multiIPRows.AppendLine("<tr><td>$safeMac</td><td>$safeIPs</td><td>Device with multiple IPs</td></tr>")
-            }
+        foreach ($entry in $anomalySummary.MultiIPDevices) {
+            $safeMac = [System.Web.HttpUtility]::HtmlEncode($entry.Key)
+            $safeIPs = [System.Web.HttpUtility]::HtmlEncode(($entry.Value -join ', '))
+            [void]$multiIPRows.AppendLine("<tr><td>$safeMac</td><td>$safeIPs</td><td>Device with multiple IPs</td></tr>")
         }
         
         $dupMACRows = New-Object System.Text.StringBuilder
-        foreach ($ip in ($ipToMACs.Keys | Sort-Object)) {
-            if ($ipToMACs[$ip].Count -gt 1) {
-                $safeIP = [System.Web.HttpUtility]::HtmlEncode($ip)
-                $safeMACs = [System.Web.HttpUtility]::HtmlEncode(($ipToMACs[$ip] -join ', '))
-                [void]$dupMACRows.AppendLine("<tr><td>$safeIP</td><td>$safeMACs</td><td>Possible ARP conflict</td></tr>")
-            }
+        foreach ($entry in $anomalySummary.DuplicateIPHosts) {
+            $safeIP = [System.Web.HttpUtility]::HtmlEncode($entry.Key)
+            $safeMACs = [System.Web.HttpUtility]::HtmlEncode(($entry.Value -join ', '))
+            [void]$dupMACRows.AppendLine("<tr><td>$safeIP</td><td>$safeMACs</td><td>Possible IP conflict or ARP anomaly</td></tr>")
         }
         
         $hasAnomalies = ($multiIPRows.Length -gt 0) -or ($dupMACRows.Length -gt 0)
@@ -2300,7 +2454,7 @@ function Export-ScanResults {
         if ($hasAnomalies) {
             $anomalyContent = @"
         <div class="anomaly-section">
-            <div class="anomaly-header">Network Anomalies &mdash; Multi-IP Devices &amp; Duplicate MAC Addresses</div>
+            <div class="anomaly-header">Network Anomalies &mdash; Multi-IP Devices &amp; Multiple MACs per IP</div>
             <div class="anomaly-body">
 "@
             if ($multiIPRows.Length -gt 0) {
@@ -2679,20 +2833,9 @@ function Complete-ScanProcess {
         }
         
         # Detect network anomalies from scan results
-        $macToIPsReport = @{}
-        $ipToMACsReport = @{}
-        foreach ($r in $ScanResults) {
-            if ($r.IsAlive -and $r.MACAddress) {
-                $m = $r.MACAddress.ToUpper()
-                $ip = $r.IPAddress
-                if (-not $macToIPsReport.ContainsKey($m)) { $macToIPsReport[$m] = [System.Collections.Generic.List[string]]::new() }
-                if (-not $ipToMACsReport.ContainsKey($ip)) { $ipToMACsReport[$ip] = [System.Collections.Generic.List[string]]::new() }
-                if ($ip -notin $macToIPsReport[$m]) { $macToIPsReport[$m].Add($ip) }
-                if ($m -notin $ipToMACsReport[$ip]) { $ipToMACsReport[$ip].Add($m) }
-            }
-        }
-        $multiIPDevices = @($macToIPsReport.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 })
-        $duplicateIPHosts = @($ipToMACsReport.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 })
+        $anomalySummary = Get-NetworkAnomalySummary -Results $ScanResults
+        $multiIPDevices = $anomalySummary.MultiIPDevices
+        $duplicateIPHosts = $anomalySummary.DuplicateIPHosts
 
         # Final summary
         $endTime = Get-Date
@@ -2718,9 +2861,9 @@ function Complete-ScanProcess {
                 Write-Host ""
                 Write-Host "  Devices with Multiple IP Addresses ($($multiIPDevices.Count) found):" -ForegroundColor Yellow
                 Write-Host "  (Same MAC address seen responding from more than one IP)" -ForegroundColor Gray
-                foreach ($entry in ($multiIPDevices | Sort-Object Name)) {
-                    Write-Host "    MAC $($entry.Name)  ->  $($entry.Value -join ', ')" -ForegroundColor White
-                    Write-Log "ANOMALY [Multi-IP] MAC $($entry.Name) => $($entry.Value -join ', ')" -Level ([LogLevel]::WARNING)
+                foreach ($entry in $multiIPDevices) {
+                    Write-Host "    MAC $($entry.Key)  ->  $($entry.Value -join ', ')" -ForegroundColor White
+                    Write-Log "ANOMALY [Multi-IP] MAC $($entry.Key) => $($entry.Value -join ', ')" -Level ([LogLevel]::WARNING)
                 }
             }
 
@@ -2728,9 +2871,9 @@ function Complete-ScanProcess {
                 Write-Host ""
                 Write-Host "  IP Addresses with Multiple MAC Addresses ($($duplicateIPHosts.Count) found):" -ForegroundColor Yellow
                 Write-Host "  (Possible IP conflict, ARP spoofing, or NIC teaming)" -ForegroundColor Gray
-                foreach ($entry in ($duplicateIPHosts | Sort-Object Name)) {
-                    Write-Host "    IP $($entry.Name)  ->  $($entry.Value -join ', ')" -ForegroundColor White
-                    Write-Log "ANOMALY [Duplicate-IP] IP $($entry.Name) => $($entry.Value -join ', ')" -Level ([LogLevel]::WARNING)
+                foreach ($entry in $duplicateIPHosts) {
+                    Write-Host "    IP $($entry.Key)  ->  $($entry.Value -join ', ')" -ForegroundColor White
+                    Write-Log "ANOMALY [Duplicate-IP] IP $($entry.Key) => $($entry.Value -join ', ')" -Level ([LogLevel]::WARNING)
                 }
             }
 

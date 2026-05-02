@@ -28,7 +28,7 @@ A comprehensive PowerShell-based network scanning tool with intelligent resource
 ### 🔍 **Network Anomaly Detection**
 
 - **Multiple IPs per Device**: Detects when the same MAC address appears on multiple IP addresses (e.g. multi-homed hosts, VM migrations)
-- **Duplicate MAC per IP**: Detects when multiple MAC addresses are associated with the same IP (e.g. ARP spoofing, load balancers)
+- **Multiple MACs per IP**: Detects when multiple MAC addresses are observed for the same IP across neighbor/ARP cache lookups (e.g. IP conflicts, ARP spoofing, load balancers)
 - **Automatic Flagging**: Anomalous entries are tracked via `MultipleIPs` / `DuplicateMAC` fields in the CSV export and hidden columns in the HTML report
 
 ### � **Service & Banner Detection**
@@ -38,7 +38,7 @@ A comprehensive PowerShell-based network scanning tool with intelligent resource
 
 ### 📊 **Professional Reporting**
 
-- **HTML Report**: 7-column visible table — Status, IP Address, Hostname, MAC Address, Open Ports, Services, Response Time — plus two hidden columns (Multiple IPs, Duplicate MAC) included in browser CSV export
+- **HTML Report**: 7-column visible table — Status, IP Address, Hostname, MAC Address, Open Ports, Services, Response Time — plus two hidden columns (Multiple IPs, Duplicate MAC) included in browser CSV export and a dedicated anomaly section for multi-IP and duplicate-IP findings
 - **Live Host Filter**: "Show Live Hosts" button hides dead hosts using a `data-alive` attribute on each row
 - **CSV Export**: PowerShell-written `.csv` includes Status, IPAddress, Hostname, MACAddress, OpenPorts, Services, Latency, MultipleIPs, DuplicateMAC; browser "Export CSV" button exports the same schema from visible rows
 - **Real-time Logging**: Timestamped log file with INFO / WARNING / ERROR / DEBUG levels
