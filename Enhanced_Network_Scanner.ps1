@@ -173,7 +173,11 @@ param(
     [switch]$VerboseOutput,
     
     [Parameter(HelpMessage = "Enable interactive mode for prompts")]
-    [switch]$Interactive
+    [switch]$Interactive,
+
+    [Parameter(HelpMessage = "Maximum retry attempts per host/port probe (1-20)")]
+    [ValidateRange(1, 20)]
+    [int]$MaxRetries = 3
 )
 
 # Load required assemblies for HTML encoding
@@ -1432,13 +1436,17 @@ function Start-AdaptiveNetworkScan {
         [bool]$EnablePortScanning = $true,
         
         [Parameter()]
-        [bool]$EnableServiceDetection = $true
+        [bool]$EnableServiceDetection = $true,
+
+        [Parameter()]
+        [int]$MaxRetries = 3
     )
     
     $allResults = [System.Collections.Generic.List[object]]::new()
     $currentThreads = [math]::Max(1, $InitialThreadCount)   # Use the caller-supplied optimized thread count
     $scanStartTime = Get-Date
     $initialWaitCompleted = $false
+    $retryQueue = [System.Collections.Generic.List[string]]::new()  # IPs that errored — get one retry
 
     try {
         Write-Log "Starting adaptive network scan with initial thread count: $currentThreads" -Level ([LogLevel]::INFO)
@@ -1458,14 +1466,15 @@ function Start-AdaptiveNetworkScan {
 
         # Process hosts in batches to avoid creating tens-of-thousands of runspace objects simultaneously
         # (Submitting all jobs at once for a /16 would exhaust memory before a single result returns)
+        # $batchSize is the initial ceiling; the fill loop reads $script:currentScanThreads each iteration
+        # so resource-monitor adjustments take effect on the next batch fill without rebuilding the pool.
         $batchSize = [math]::Min($currentThreads, 1000)
-        Write-Log "Processing $($HostList.Count) hosts in batches of $batchSize" -Level ([LogLevel]::INFO)
-        
-        # Note: PowerShell runspace pools cannot be dynamically resized after creation.
-        # The dynamic thread management works by tracking $script:currentScanThreads for logging purposes.
+        Write-Log "Processing $($HostList.Count) hosts in batches of up to $batchSize (adapts with resource monitor)" -Level ([LogLevel]::INFO)
 
-        # Create runspace pool with initial thread count
-        $runspacePool = [runspacefactory]::CreateRunspacePool(1, $currentThreads)
+        # Create the pool with 2x the initial thread count as the ceiling so the resource monitor
+        # can increase concurrency without needing a pool rebuild, while still capping runaway growth.
+        $poolMaxThreads = [math]::Min($currentThreads * 2, 5000)
+        $runspacePool = [runspacefactory]::CreateRunspacePool(1, $poolMaxThreads)
         $runspacePool.Open()
 
         # -------------------------------------------------------------------------
@@ -1605,12 +1614,15 @@ function Start-AdaptiveNetworkScan {
 
             # --- Hostname resolution: DNS first, then NetBIOS fallback ---
             function Resolve-HostName {
-                param($IP)
-                # 1. DNS PTR lookup
+                param($IP, $TimeoutMs = 2000)
+                # 1. Async DNS PTR lookup with explicit timeout (avoids OS default ~5s block)
                 try {
-                    $entry = [System.Net.Dns]::GetHostEntry($IP)
-                    if ($entry -and $entry.HostName -and $entry.HostName -ne $IP) {
-                        return $entry.HostName
+                    $task = [System.Net.Dns]::GetHostEntryAsync($IP)
+                    if ($task.Wait($TimeoutMs)) {
+                        $entry = $task.Result
+                        if ($entry -and $entry.HostName -and $entry.HostName -ne $IP) {
+                            return $entry.HostName
+                        }
                     }
                 }
                 catch { }
@@ -1687,10 +1699,17 @@ function Start-AdaptiveNetworkScan {
                         default { }  # Just read what the server sends
                     }
 
-                    $buf = New-Object byte[] 1024
-                    $read = $stream.Read($buf, 0, 1024)
+                    $buf = New-Object byte[] 2048
+                    $read = $stream.Read($buf, 0, 2048)
                     if ($read -gt 0) {
                         $raw = [System.Text.Encoding]::ASCII.GetString($buf, 0, $read)
+                        # For HTTP responses extract the Server header — more reliable than truncating body
+                        if ($raw -match '^HTTP/') {
+                            $serverLine = ($raw -split "`r`n") | Where-Object { $_ -match '^Server:\s*' } | Select-Object -First 1
+                            if ($serverLine) { return ($serverLine -replace '^Server:\s*', '').Trim() }
+                            # Fall back to the HTTP status line
+                            return ($raw -split "`r`n")[0].Trim()
+                        }
                         return $raw.Substring(0, [math]::Min(200, $raw.Length)).Trim()
                     }
                 }
@@ -1734,7 +1753,7 @@ function Start-AdaptiveNetworkScan {
                 # TCP probe: run if ICMP failed AND method allows TCP
                 if (-not $discoveryResult.IsAlive -and $dm -in @('TCP', 'Both', 'Aggressive')) {
                     $tcpProbePorts = @(80, 443, 22, 445, 135, 139, 3389, 8080, 53, 25)
-                    $discoveryResult = Test-TCPProbe -IP $IPAddress -Timeout ([math]::Min($TimeoutMs, 1000)) -Retries ([math]::Min($MaxRetries, 3)) -ProbePorts $tcpProbePorts
+                    $discoveryResult = Test-TCPProbe -IP $IPAddress -Timeout ([math]::Min($TimeoutMs, 1000)) -Retries $MaxRetries -ProbePorts $tcpProbePorts
                 }
 
                 # UDP probe: Aggressive mode only
@@ -1750,7 +1769,7 @@ function Start-AdaptiveNetworkScan {
                     $result.Status = "Alive"
 
                     # ---- Hostname resolution ----
-                    $result.Hostname = Resolve-HostName -IP $IPAddress
+                    $result.Hostname = Resolve-HostName -IP $IPAddress -TimeoutMs $TimeoutMs
 
                     # ---- MAC address (ARP) ----
                     $macObservations = [System.Collections.Generic.List[string]]::new()
@@ -1873,8 +1892,9 @@ function Start-AdaptiveNetworkScan {
 
         while ($hostIndex -lt $HostList.Count -or $allJobs.Count -gt 0) {
 
-            # Fill up to batchSize active jobs
-            while ($hostIndex -lt $HostList.Count -and $allJobs.Count -lt $batchSize) {
+            # Fill up to the current dynamic concurrency limit (respects resource-monitor adjustments)
+            $activeConcurrencyLimit = [math]::Min($script:currentScanThreads, 1000)
+            while ($hostIndex -lt $HostList.Count -and $allJobs.Count -lt $activeConcurrencyLimit) {
                 $hostIP = $HostList[$hostIndex++]
                 $ps = [powershell]::Create()
                 $ps.RunspacePool = $runspacePool
@@ -1886,7 +1906,7 @@ function Start-AdaptiveNetworkScan {
                 [void]$ps.AddParameter("ServicePorts", $Global:ServicePorts)
                 [void]$ps.AddParameter("EnablePortScanning", $EnablePortScanning)
                 [void]$ps.AddParameter("EnableServiceDetection", $EnableServiceDetection)
-                [void]$ps.AddParameter("MaxRetries", 3)
+                [void]$ps.AddParameter("MaxRetries", $MaxRetries)
 
                 $allJobs.Add(@{ PS = $ps; Handle = $ps.BeginInvoke(); HostIP = $hostIP })
             }
@@ -1902,12 +1922,8 @@ function Start-AdaptiveNetworkScan {
                         if ($res) { $allResults.AddRange([object[]]$res) }
                     }
                     catch {
-                        Write-Log "Job error for $($job.HostIP): $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
-                        $allResults.Add(@{
-                                IPAddress = $job.HostIP; Hostname = $null; MACAddress = $null
-                                IsAlive = $false; Status = "JobError"; Errors = @($_.Exception.Message)
-                                OpenPorts = @(); Services = @(); ScanTime = 0
-                            })
+                        Write-Log "Job error for $($job.HostIP): $($_.Exception.Message) — queued for retry" -Level ([LogLevel]::WARNING)
+                        $retryQueue.Add($job.HostIP)  # Retry once; don't record as failed yet
                     }
                     finally {
                         try { $job.PS.Dispose() } catch {}
@@ -1917,11 +1933,17 @@ function Start-AdaptiveNetworkScan {
                 }
             }
 
-            # Progress every 30 seconds
+            # Progress every 30 seconds with ETA
             $now = Get-Date
             if (($now - $lastProgressReport).TotalSeconds -ge 30) {
                 $pct = [math]::Round(($completedJobs / $HostList.Count) * 100, 1)
-                Write-Log "Progress: $completedJobs/$($HostList.Count) hosts ($pct%), threads: $($script:currentScanThreads)" -Level ([LogLevel]::INFO)
+                $elapsedSec = ($now - $scanStartTime).TotalSeconds
+                $etaStr = if ($completedJobs -gt 0) {
+                    $remainingHosts = $HostList.Count - $completedJobs
+                    $rate = $completedJobs / $elapsedSec   # hosts/sec
+                    "$([math]::Round($remainingHosts / $rate / 60, 1))min"
+                } else { '?' }
+                Write-Log "Progress: $completedJobs/$($HostList.Count) hosts ($pct%) | Active jobs: $($allJobs.Count) | Threads: $($script:currentScanThreads) | ETA: $etaStr" -Level ([LogLevel]::INFO)
                 $lastProgressReport = $now
             }
         }
@@ -1929,6 +1951,52 @@ function Start-AdaptiveNetworkScan {
         # Cleanup runspace pool
         $runspacePool.Close()
         $runspacePool.Dispose()
+
+        # -----------------------------------------------------------------------
+        # Retry pass — re-scan hosts that threw a job error in the main loop
+        # -----------------------------------------------------------------------
+        if ($retryQueue.Count -gt 0) {
+            Write-Log "Retrying $($retryQueue.Count) host(s) that errored during initial scan..." -Level ([LogLevel]::INFO)
+            $retryPoolSize = [math]::Min($retryQueue.Count, 50)
+            $retryPool = [runspacefactory]::CreateRunspacePool(1, $retryPoolSize)
+            $retryPool.Open()
+            $retryJobs = [System.Collections.Generic.List[hashtable]]::new()
+
+            foreach ($retryIP in $retryQueue) {
+                $ps = [powershell]::Create()
+                $ps.RunspacePool = $retryPool
+                [void]$ps.AddScript($scriptBlock)
+                [void]$ps.AddParameter("IPAddress", $retryIP)
+                [void]$ps.AddParameter("PortList", $PortList)
+                [void]$ps.AddParameter("TimeoutMs", $TimeoutMs)
+                [void]$ps.AddParameter("DiscoveryMethod", $DiscoveryMethod)
+                [void]$ps.AddParameter("ServicePorts", $Global:ServicePorts)
+                [void]$ps.AddParameter("EnablePortScanning", $EnablePortScanning)
+                [void]$ps.AddParameter("EnableServiceDetection", $EnableServiceDetection)
+                [void]$ps.AddParameter("MaxRetries", $MaxRetries)
+                $retryJobs.Add(@{ PS = $ps; Handle = $ps.BeginInvoke(); HostIP = $retryIP })
+            }
+
+            foreach ($rJob in $retryJobs) {
+                try {
+                    $res = $rJob.PS.EndInvoke($rJob.Handle)
+                    if ($res) { $allResults.AddRange([object[]]$res) }
+                }
+                catch {
+                    Write-Log "Retry also failed for $($rJob.HostIP): $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
+                    $allResults.Add(@{
+                        IPAddress = $rJob.HostIP; Hostname = $null; MACAddress = $null
+                        IsAlive = $false; Status = "JobError"; Errors = @($_.Exception.Message)
+                        OpenPorts = @(); Services = @(); ScanTime = 0
+                    })
+                }
+                finally { try { $rJob.PS.Dispose() } catch {} }
+            }
+
+            $retryPool.Close()
+            $retryPool.Dispose()
+            Write-Log "Retry pass complete." -Level ([LogLevel]::INFO)
+        }
 
         # -----------------------------------------------------------------------
         # Post-scan: detect devices with multiple IPs and same-IP multiple MACs
@@ -2782,7 +2850,7 @@ function Start-NetworkScan {
         
         # Use adaptive scanning for better performance and resource utilization
         $discoveryMethod = [DiscoveryMethod]::$Discovery
-        $allResults = Start-AdaptiveNetworkScan -HostList $hostList -PortList $Ports -InitialThreadCount $MaxThreads -TimeoutMs $Timeout -DiscoveryMethod $discoveryMethod -EnablePortScanning $script:EnablePortScanning -EnableServiceDetection $script:EnableServiceDetection
+        $allResults = Start-AdaptiveNetworkScan -HostList $hostList -PortList $Ports -InitialThreadCount $MaxThreads -TimeoutMs $Timeout -DiscoveryMethod $discoveryMethod -EnablePortScanning $script:EnablePortScanning -EnableServiceDetection $script:EnableServiceDetection -MaxRetries $MaxRetries
         
         Write-Log "Network scan completed. Processing results..." -Level ([LogLevel]::INFO)
         
