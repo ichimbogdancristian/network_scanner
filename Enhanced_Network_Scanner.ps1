@@ -1229,8 +1229,9 @@ namespace NetScanArp
             return h;
         }
 
+        // "sent" receives every target that at least one request was really sent to
         public static Dictionary<string, List<string>> Sweep(string device, byte[] srcMac, string srcIp,
-            string[] ownIps, string[] targets, int rounds, int lingerMs)
+            string[] ownIps, string[] targets, int rounds, int lingerMs, HashSet<string> sent)
         {
             HashSet<string> wanted = new HashSet<string>(targets);
             HashSet<string> own = new HashSet<string>(ownIps);
@@ -1269,21 +1270,18 @@ namespace NetScanArp
                 reader.IsBackground = true;
                 reader.Start();
 
-                int failed = 0;
                 for (int round = 0; round < rounds; round++)
                 {
                     for (int i = 0; i < targets.Length; i++)
                     {
                         // Own addresses use an ARP probe (sender 0.0.0.0) so another owner will answer
                         byte[] req = BuildRequest(srcMac, own.Contains(targets[i]) ? "0.0.0.0" : srcIp, targets[i]);
-                        if (pcap_sendpacket(tx, req, req.Length) != 0) failed++;
+                        if (pcap_sendpacket(tx, req, req.Length) == 0) sent.Add(targets[i]);
                         // About 200 requests per second, to stay gentle on switches
                         if (i % 3 == 2) Thread.Sleep(15);
                     }
                     Thread.Sleep(lingerMs);
                 }
-                if (failed * 10 > targets.Length * rounds)
-                    throw new InvalidOperationException(failed + " ARP requests could not be sent");
             }
             finally
             {
@@ -1423,11 +1421,18 @@ function Invoke-ArpSweep {
             Write-Log "${Label}: $($plan.Targets.Count) addresses via $($plan.Name), $($Survey.Rounds) rounds (about $seconds s)" -Level ([LogLevel]::INFO)
             $mac = [byte[]]@($plan.MAC.Split(':') | ForEach-Object { [Convert]::ToByte($_, 16) })
             $ownIPs = [string[]]@($Survey.Plans | Where-Object { $_.Index -eq $plan.Index } | ForEach-Object { $_.IP })
-            $seen = [NetScanArp.Engine]::Sweep("\Device\NPF_$($plan.Guid)", $mac, $plan.IP, $ownIPs, $plan.Targets.ToArray(), $Survey.Rounds, 1000)
+            $sent = [System.Collections.Generic.HashSet[string]]::new()
+            $seen = [NetScanArp.Engine]::Sweep("\Device\NPF_$($plan.Guid)", $mac, $plan.IP, $ownIPs, $plan.Targets.ToArray(), $Survey.Rounds, 1000, $sent)
             foreach ($ip in $seen.Keys) {
                 foreach ($m in $seen[$ip]) { Add-SurveyMAC -Survey $Survey -IP $ip -MAC $m }
             }
-            foreach ($ip in $plan.Targets) { $Survey.Checked[$ip] = $true }
+            # Only addresses that were really probed count as checked
+            foreach ($ip in $sent) { $Survey.Checked[$ip] = $true }
+            $unsent = $plan.Targets.Count - $sent.Count
+            if ($unsent -gt 0) {
+                $Survey.Reason = "$($plan.Name): ARP requests to $unsent of $($plan.Targets.Count) addresses could not be sent"
+                Write-Log "$Label incomplete on $($Survey.Reason)" -Level ([LogLevel]::WARNING)
+            }
             Write-Log "${Label}: $($seen.Count) addresses answered" -Level ([LogLevel]::INFO)
         }
         catch {
@@ -1734,7 +1739,8 @@ function Start-AdaptiveNetworkScan {
         # Per-host scan scriptblock (self-contained — no external function deps)
         # Implements:
         #   - ICMP primary discovery with up to MaxRetries attempts
-        #   - TCP fallback (common ports) with up to MaxRetries attempts on timeouts
+        #   - TCP fallback: common ports with up to MaxRetries attempts on timeouts, then the
+        #     configured ports once if no ARP check covered the host; stops at the first answer
         #   - UDP DNS probe (Aggressive mode only)
         #   - Hostname resolution (DNS + NetBIOS)
         #   - MAC addresses from the ARP check, neighbor cache as fallback
@@ -1778,11 +1784,26 @@ function Start-AdaptiveNetworkScan {
                 return @{ IsAlive = $false; ResponseTime = $null; Method = "ICMP" }
             }
 
+            # --- Outcome of one connect attempt: Open, Refused, Error or Timeout (no answer yet) ---
+            function Get-ConnectState {
+                param($Attempt)
+                $t = $Attempt.Task
+                if (-not $t -or -not $t.IsCompleted -or $t.IsCanceled) { return 'Timeout' }
+                if ($t.IsFaulted) {
+                    $se = $t.Exception.InnerException
+                    if ($se -is [System.Net.Sockets.SocketException] -and $se.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionRefused) { return 'Refused' }
+                    return 'Error'
+                }
+                if ($Attempt.Client.Connected) { return 'Open' }
+                return 'Timeout'
+            }
+
             # --- Parallel TCP connect to a set of ports ---
             # Returns @{ Port = 'Open' | 'Refused' | 'Timeout'; ... } plus connect times for answered ports.
             # Only timed-out ports are retried: a refusal (RST) is a definitive answer.
+            # -StopOnAnswer (discovery) returns at the first open/refused port; the others may be untested.
             function Test-TcpPorts {
-                param($IP, [int[]]$Ports, $Timeout, $Retries, $Concurrency)
+                param($IP, [int[]]$Ports, $Timeout, $Retries, $Concurrency, [switch]$StopOnAnswer)
                 $state = @{}
                 $rtt = @{}
                 $pending = @($Ports)
@@ -1804,7 +1825,8 @@ function Start-AdaptiveNetworkScan {
                             if ($a.Task -and $a.Task.IsCompleted) { $a.DoneMs = $sw.ElapsedMilliseconds }
                             elseif ($a.Task) { $waiting.Add($a) }
                         }
-                        while ($waiting.Count -gt 0) {
+                        $answered = $StopOnAnswer -and @($attempts | Where-Object { (Get-ConnectState $_) -in @('Open', 'Refused') }).Count -gt 0
+                        while ($waiting.Count -gt 0 -and -not $answered) {
                             $left = [int]($Timeout - $sw.ElapsedMilliseconds)
                             if ($left -le 0) { break }
                             $idx = -1
@@ -1812,32 +1834,21 @@ function Start-AdaptiveNetworkScan {
                             if ($idx -lt 0) { break }
                             $now = $sw.ElapsedMilliseconds
                             for ($w = $waiting.Count - 1; $w -ge 0; $w--) {
-                                if ($waiting[$w].Task.IsCompleted) { $waiting[$w].DoneMs = $now; $waiting.RemoveAt($w) }
+                                if ($waiting[$w].Task.IsCompleted) {
+                                    $waiting[$w].DoneMs = $now
+                                    if ($StopOnAnswer -and (Get-ConnectState $waiting[$w]) -in @('Open', 'Refused')) { $answered = $true }
+                                    $waiting.RemoveAt($w)
+                                }
                             }
                         }
                         foreach ($a in $attempts) {
-                            $t = $a.Task
-                            if ($t -and $t.IsCompleted -and -not $t.IsFaulted -and -not $t.IsCanceled -and $a.Client.Connected) {
-                                $state[$a.Port] = 'Open'
-                                $rtt[$a.Port] = $a.DoneMs
-                            }
-                            elseif ($t -and $t.IsFaulted) {
-                                $se = $t.Exception.InnerException
-                                if ($se -is [System.Net.Sockets.SocketException] -and $se.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionRefused) {
-                                    $state[$a.Port] = 'Refused'
-                                    $rtt[$a.Port] = $a.DoneMs
-                                }
-                                else {
-                                    # Unreachable/other errors: don't burn retries on it
-                                    $state[$a.Port] = 'Error'
-                                }
-                            }
-                            else {
-                                $state[$a.Port] = 'Timeout'
-                                $timedOut.Add($a.Port)
-                            }
+                            # 'Error' (unreachable etc.) is not retried
+                            $state[$a.Port] = Get-ConnectState $a
+                            if ($state[$a.Port] -in @('Open', 'Refused')) { $rtt[$a.Port] = $a.DoneMs }
+                            elseif ($state[$a.Port] -eq 'Timeout') { $timedOut.Add($a.Port) }
                             try { $a.Client.Dispose() } catch { }
                         }
+                        if ($answered) { return @{ State = $state; RTT = $rtt } }
                     }
                     $pending = $timedOut.ToArray()
                     if ($pending.Count -gt 0 -and $attempt -lt $Retries) { Start-Sleep -Milliseconds 100 }
@@ -1848,7 +1859,7 @@ function Start-AdaptiveNetworkScan {
             # --- TCP discovery: any open OR refused port proves the host is up ---
             function Test-TCPProbe {
                 param($IP, $Timeout, $Retries, [int[]]$ProbePorts, $Concurrency)
-                $probe = Test-TcpPorts -IP $IP -Ports $ProbePorts -Timeout $Timeout -Retries $Retries -Concurrency $Concurrency
+                $probe = Test-TcpPorts -IP $IP -Ports $ProbePorts -Timeout $Timeout -Retries $Retries -Concurrency $Concurrency -StopOnAnswer
                 foreach ($port in $ProbePorts) {
                     if ($probe.State[$port] -in @('Open', 'Refused')) {
                         return @{ IsAlive = $true; ResponseTime = $probe.RTT[$port]; Method = "TCP:$port ($($probe.State[$port]))"; Probe = $probe }
@@ -2028,6 +2039,13 @@ function Start-AdaptiveNetworkScan {
                     $tcpProbePorts = @(80, 443, 22, 445, 135, 139, 3389, 8080, 53, 25)
                     # Probes run in parallel, so the full timeout is affordable (Windows needs ~1s to report a refusal)
                     $discoveryResult = Test-TCPProbe -IP $IPAddress -Timeout $TimeoutMs -Retries $discoveryRetries -ProbePorts $tcpProbePorts -Concurrency $tcpProbePorts.Count
+
+                    # Then the configured ports, so a host that only accepts e.g. 9000 is found too. Not needed after an
+                    # ARP check, which already settled whether the host is up. One attempt keeps absent hosts affordable.
+                    $extraPorts = @($PortList | Where-Object { $_ -notin $tcpProbePorts } | Select-Object -Unique)
+                    if (-not $discoveryResult.IsAlive -and -not $ArpChecked -and -not $arpAnswered -and $extraPorts.Count -gt 0) {
+                        $discoveryResult = Test-TCPProbe -IP $IPAddress -Timeout $TimeoutMs -Retries 1 -ProbePorts $extraPorts -Concurrency $PortConcurrency
+                    }
                 }
 
                 # UDP probe: Aggressive mode only
@@ -2158,6 +2176,45 @@ function Start-AdaptiveNetworkScan {
         }
 
         # -----------------------------------------------------------------------
+        # Scan a (usually short) list of hosts, never more at once than the current
+        # worker count. Emits one result per host; failures become "JobError".
+        # -----------------------------------------------------------------------
+        $scanHostGroup = {
+            param([string[]]$Hosts)
+            $workers = [math]::Max(1, [math]::Min($Hosts.Count, $currentThreads))
+            $pool = [runspacefactory]::CreateRunspacePool(1, $workers)
+            try {
+                $pool.Open()
+                $jobs = [System.Collections.Generic.List[hashtable]]::new()
+                $next = 0
+                while ($next -lt $Hosts.Count -or $jobs.Count -gt 0) {
+                    while ($next -lt $Hosts.Count -and $jobs.Count -lt $workers) {
+                        $jobs.Add((& $startHostJob $Hosts[$next++] $pool))
+                    }
+                    Start-Sleep -Milliseconds 80
+                    for ($i = $jobs.Count - 1; $i -ge 0; $i--) {
+                        $job = $jobs[$i]
+                        if (-not $job.Handle.IsCompleted) { continue }
+                        try { $job.PS.EndInvoke($job.Handle) }
+                        catch {
+                            Write-Log "Scan failed again for $($job.HostIP): $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
+                            @{
+                                IPAddress = $job.HostIP; Hostname = $null; MACAddress = $null
+                                IsAlive = $false; Status = "JobError"; Errors = @($_.Exception.Message)
+                                OpenPorts = @(); Services = @(); ScanTime = 0
+                            }
+                        }
+                        finally {
+                            try { $job.PS.Dispose() } catch {}
+                            $jobs.RemoveAt($i)
+                        }
+                    }
+                }
+            }
+            finally { $pool.Dispose() }
+        }
+
+        # -----------------------------------------------------------------------
         # Submit jobs in batches to avoid creating tens-of-thousands of runspace
         # objects at once (critical for /16 or larger ranges)
         # -----------------------------------------------------------------------
@@ -2229,33 +2286,7 @@ function Start-AdaptiveNetworkScan {
         # -----------------------------------------------------------------------
         if ($retryQueue.Count -gt 0) {
             Write-Log "Retrying $($retryQueue.Count) host(s) that errored during initial scan..." -Level ([LogLevel]::INFO)
-            $retryPoolSize = [math]::Min($retryQueue.Count, 50)
-            $retryPool = [runspacefactory]::CreateRunspacePool(1, $retryPoolSize)
-            $retryPool.Open()
-            $retryJobs = [System.Collections.Generic.List[hashtable]]::new()
-
-            foreach ($retryIP in $retryQueue) {
-                $retryJobs.Add((& $startHostJob $retryIP $retryPool))
-            }
-
-            foreach ($rJob in $retryJobs) {
-                try {
-                    $res = $rJob.PS.EndInvoke($rJob.Handle)
-                    if ($res) { $allResults.AddRange([object[]]$res) }
-                }
-                catch {
-                    Write-Log "Retry also failed for $($rJob.HostIP): $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
-                    $allResults.Add(@{
-                            IPAddress = $rJob.HostIP; Hostname = $null; MACAddress = $null
-                            IsAlive = $false; Status = "JobError"; Errors = @($_.Exception.Message)
-                            OpenPorts = @(); Services = @(); ScanTime = 0
-                        })
-                }
-                finally { try { $rJob.PS.Dispose() } catch {} }
-            }
-
-            $retryPool.Close()
-            $retryPool.Dispose()
+            foreach ($res in @(& $scanHostGroup $retryQueue.ToArray())) { $allResults.Add($res) }
             Write-Log "Retry pass complete." -Level ([LogLevel]::INFO)
         }
 
@@ -2263,6 +2294,15 @@ function Start-AdaptiveNetworkScan {
         # Second ARP check: catches devices that joined or answered during the scan
         # -----------------------------------------------------------------------
         Invoke-ArpSweep -Survey $ArpSurvey -Label 'ARP check 2/2'
+
+        # Hosts that only showed up now have not been port-scanned yet: scan them before reporting
+        $lateHosts = @($allResults | Where-Object { -not $_.IsAlive -and $_.Status -ne 'JobError' -and $ArpSurvey.MACs[$_.IPAddress] } | ForEach-Object { $_.IPAddress })
+        if ($lateHosts.Count -gt 0) {
+            Write-Log "Scanning $($lateHosts.Count) host(s) first seen in the second ARP check..." -Level ([LogLevel]::INFO)
+            [void]$allResults.RemoveAll([Predicate[object]] { param($x) $lateHosts -contains $x.IPAddress })
+            foreach ($res in @(& $scanHostGroup $lateHosts)) { $allResults.Add($res) }
+        }
+
         foreach ($r in $allResults) {
             $macs = $ArpSurvey.MACs[$r.IPAddress]
             if ($macs) {
@@ -2270,8 +2310,8 @@ function Start-AdaptiveNetworkScan {
                 $r.MACAddress = $macs[0]
                 $r.ConflictChecked = [bool]$ArpSurvey.Checked[$r.IPAddress]
                 if (-not $r.IsAlive) {
+                    # Only failed scans get here: the host is up, but Status stays "JobError" because its ports are unknown
                     $r.IsAlive = $true
-                    $r.Status = "Alive"
                     $r.DiscoveryMethod = "ARP"
                 }
             }
@@ -2815,7 +2855,8 @@ $anomalyContent
     </div>
 
     <script>
-        // Real-time case-insensitive per-column filtering
+        // Row visibility = live-only filter AND case-insensitive per-column filters
+        var liveOnly = false;
         function applyColumnFilters() {
             var inputs = document.querySelectorAll('.filter-row input');
             var filters = [];
@@ -2825,8 +2866,8 @@ $anomalyContent
             var rows = document.querySelectorAll('#resultsTable tbody tr');
             rows.forEach(function(row) {
                 var cells = row.querySelectorAll('td');
-                var visible = true;
-                for (var i = 0; i < filters.length; i++) {
+                var visible = !liveOnly || row.getAttribute('data-alive') === 'true';
+                for (var i = 0; visible && i < filters.length; i++) {
                     if (filters[i] && cells[i]) {
                         var text = (cells[i].textContent || '').toLowerCase();
                         if (text.indexOf(filters[i]) === -1) {
@@ -2840,7 +2881,8 @@ $anomalyContent
         }
         function clearFilters() {
             document.querySelectorAll('.filter-row input').forEach(function(input) { input.value = ''; });
-            document.querySelectorAll('#resultsTable tbody tr').forEach(function(row) { row.style.display = ''; });
+            liveOnly = false;
+            applyColumnFilters();
         }
         function exportToCSV() {
             var ths = document.querySelectorAll('#resultsTable thead tr:first-child th');
@@ -2865,10 +2907,8 @@ $anomalyContent
             window.URL.revokeObjectURL(url);
         }
         function filterLiveHosts() {
-            clearFilters();
-            document.querySelectorAll('#resultsTable tbody tr').forEach(function(row) {
-                row.style.display = (row.getAttribute('data-alive') === 'true') ? '' : 'none';
-            });
+            liveOnly = true;
+            applyColumnFilters();
         }
         function showAllHosts() {
             clearFilters();

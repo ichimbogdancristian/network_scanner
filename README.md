@@ -7,7 +7,7 @@ A comprehensive PowerShell-based network scanning tool with intelligent resource
 ### 🔍 **Advanced Network Discovery**
 
 - **ICMP Primary Discovery**: Up to `-MaxRetries` (default 3) attempts per host with early exit on hard failures (unreachable/network unreachable)
-- **Automatic Fallback Chain**: Fallback behavior is controlled by the `-Discovery` parameter — `Both` (default) adds a parallel TCP probe on 10 common ports (an open **or refused** port proves the host is up); `Aggressive` also adds a UDP DNS probe as last resort
+- **Automatic Fallback Chain**: Fallback behavior is controlled by the `-Discovery` parameter — `Both` (default) adds a parallel TCP probe on 10 common ports, then on the configured `-Ports` when no ARP check covered the host (an open **or refused** port proves the host is up, and the probe stops at the first answer); `Aggressive` also adds a UDP DNS probe as last resort
 - **ARP-Assisted Discovery**: On directly connected ranges, a device that answers ARP counts as live even if its firewall drops ping and TCP (needs [Npcap](https://npcap.com))
 - **Auto-Detection**: Automatically detects the local network range from the active adapter
 - **Flexible Range Support**: Supports CIDR notation (e.g. `192.168.1.0/24`, `10.0.0.0/16`); a non-aligned address such as `192.168.1.50/24` is aligned to its network (`192.168.1.0/24`)
@@ -199,8 +199,8 @@ All probes are TCP connects, so UDP-only services (DHCP 67, TFTP 69, NTP 123, Ne
 | Method             | Behavior                                                               |
 | ------------------ | ---------------------------------------------------------------------- |
 | `ICMP`             | Ping only — fast, but blocked by many firewalls                        |
-| `TCP`              | Parallel TCP connect to 10 common probe ports (open or refused = up)   |
-| `Both` _(default)_ | ICMP first; if no response, falls back to TCP probe on 10 common ports |
+| `TCP`              | Parallel TCP connect to 10 common ports, then the configured `-Ports` (open or refused = up) |
+| `Both` _(default)_ | ICMP first; if no response, falls back to the same TCP probe |
 | `Aggressive`       | ICMP → TCP probe → UDP DNS probe                                       |
 
 ## Output Files
@@ -213,7 +213,7 @@ The script first asks for the network name and puts it at the start of each file
 | `NetworkScan_Report_YYYYMMDD_HHMMSS.csv`  | CSV export of every scanned host                                  |
 | `NetworkScan_YYYYMMDD_HHMMSS.log`         | Timestamped log file (INFO/WARNING/ERROR/DEBUG)                   |
 
-The HTML report's built-in **Export to CSV** button exports only the currently visible rows (respects the live-host filter).
+The HTML report's built-in **Export to CSV** button exports only the currently visible rows (respects the live-host and column filters, which can be combined).
 
 ## Performance Optimization
 
@@ -298,6 +298,9 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
   - MAC lookups could mix adapters connected to different networks
   - Live host count was wrong with exactly one live host
   - Hosts whose scan failed were never retried
+  - TCP discovery ignored the configured ports, so a host answering only on e.g. 9000 was never scanned
+  - Devices first seen in the second ARP check were listed without a hostname or port scan
+  - Column filters in the HTML report cancelled the live-host filter
   - Range auto-detection now prefers the adapter with the default route
 - ⚡ **Performance**: No more `arp -a` process per host; starting threads reduced from 64 to 16 per logical CPU; unanswered local addresses are probed once
 
