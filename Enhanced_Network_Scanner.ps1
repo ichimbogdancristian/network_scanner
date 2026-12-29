@@ -1,54 +1,63 @@
-<#
+﻿<#
 .SYNOPSIS
     Enhanced Network Scanner
-
+    
 .DESCRIPTION
-    A comprehensive network scanning tool with service detection, memory monitoring, and intelligent resource management capabilities.
-
+    A comprehensive network scanning tool with service detection,
+    memory monitoring, and intelligent resource management capabilities.
+    
 .PARAMETER NetworkRange
     The network range to scan (e.g., "192.168.1.0/24")
+    
+.PARAMETER NetworkName
+    Name of the network, placed at the start of the report, CSV and log file names.
+    The script asks for it first if it is not given; leave it empty for no prefix.
 
 .PARAMETER Ports
     Array of ports to scan (default: common ports)
-
+    
 .PARAMETER OutputPath
     Path for output files (default: current directory)
-
+    
 .PARAMETER MaxThreads
     Maximum number of concurrent threads (auto-calculated if not specified)
-
+    
 .PARAMETER Timeout
     Timeout in milliseconds for network operations (default: 2000)
-
+    
 .PARAMETER EnableEmail
     Enable email notifications
-
+    
 .PARAMETER EmailTo
     Email address for notifications
-
+    
 .PARAMETER SMTPServer
     SMTP server for email notifications
-
+    
 .PARAMETER SMTPUsername
     SMTP username for authentication
-
+    
 .PARAMETER MemoryLimitMB
-    Memory limit in MB before triggering garbage collection (default: 200)
-
+    Memory limit in MB before triggering garbage collection (default: 0 = 25% of physical RAM)
+    
+.PARAMETER ArpRounds
+    ARP requests sent to each address in the IP conflict check, before and after the scan
+    (default: 3, 0 = off). Needs Npcap and a directly connected range.
+    
 .PARAMETER VerboseOutput
     Enable verbose output
-
+    
 .EXAMPLE
     .\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -VerboseOutput
-
+    
 .EXAMPLE
     .\Enhanced_Network_Scanner.ps1 -NetworkRange "10.0.0.0/16" -Ports @(80,443,22,21) -OutputPath "C:\Scans"
-
+    
 .NOTES
     Author: Enhanced Network Scanner
-    Version: 2.0
+    Version: 2.3
     Created: July 2025
-
+    
     Requirements:
     - PowerShell 5.1 or higher
     - Network connectivity to target ranges
@@ -74,6 +83,7 @@
    - Host discovery functions
    - Port scanning capabilities
    - Service detection and banner grabbing
+   - ARP conflict survey (every MAC answering for an IP)
 
 4. THREAD MANAGEMENT
    - Intelligent thread optimization
@@ -97,167 +107,222 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false, HelpMessage = "Network range to scan (e.g., '192.168.1.0/24')")]
-    [ValidateScript({
+    [ValidateScript({ 
             if ([string]::IsNullOrEmpty($_)) { return $true }
-            return $_ -match '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+            if ($_ -notmatch '^(\d{1,3}\.){3}\d{1,3}\/(\d{1,2})$') { return $false }
+            $octets = $_.Split('/')[0].Split('.')
+            foreach ($octet in $octets) {
+                if ([int]$octet -gt 255) { throw "IP octet value out of range (0-255): $octet" }
+            }
+            $cidr = [int]$Matches[2]
+            if ($cidr -lt 8 -or $cidr -gt 30) { throw "CIDR prefix must be between /8 and /30. Got: /$cidr" }
+            return $true
         })]
-    [string]$NetworkRange
-    ,
+    [string]$NetworkRange,
+
+    [Parameter(HelpMessage = "Network name placed at the start of the output file names")]
+    [string]$NetworkName,
+    
     [Parameter(HelpMessage = "Array of ports to scan")]
-    [object[]]$Ports
-    ,
+    [ValidateRange(1, 65535)]
+    [int[]]$Ports = @(
+        # NOTE: all probes are TCP connects. UDP-only services (DHCP 67, TFTP 69, NTP 123,
+        # NetBIOS-NS 137, SNMP 161/162, IKE 500) are intentionally not in the default list
+        # because a TCP connect to them is never answered.
+        # --- File Transfer ---
+        21, 22,
+        # --- Email ---
+        25, 110, 143, 465, 587, 993, 995,
+        # --- Web ---
+        80, 443, 8080, 8443, 8888, 9090,
+        # --- DNS (TCP) ---
+        53,
+        # --- Windows / SMB / RPC ---
+        135, 139, 389, 445, 636,
+        # --- Remote access ---
+        23, 3389, 5900, 5800, 5985, 5986,
+        # --- Databases ---
+        1433, 1521, 3306, 5432, 6379, 27017,
+        # --- Other services ---
+        1723, 2049, 3000, 3128,
+        4444, 4848, 5000, 5001, 6000, 6443,
+        7001, 8000, 8008, 8009, 8161, 8180,
+        9000, 9100, 9101, 9200, 9300, 9418, 9999, 10000,
+        11211, 15672, 37777, 61616
+    ),
+    
     [Parameter(HelpMessage = "Output directory path")]
     [ValidateScript({ Test-Path -Path $_ -IsValid })]
-    [string]$OutputPath = (Get-Location).Path
-    ,
+    [string]$OutputPath = (Get-Location).Path,
+    
     [Parameter(HelpMessage = "Maximum number of concurrent threads")]
     [ValidateRange(1, 5000)]
-    [int]$MaxThreads
-    ,
+    [int]$MaxThreads,
+    
     [Parameter(HelpMessage = "Timeout in milliseconds for network operations")]
     [ValidateRange(500, 30000)]
-    [int]$Timeout = 2000
-    ,
+    [int]$Timeout = 2000,
+    
     [Parameter(HelpMessage = "Host discovery method")]
     [ValidateSet("ICMP", "TCP", "Both", "Aggressive")]
-    [string]$Discovery = "Both"
-    ,
+    [string]$Discovery = "Both",
+    
     [Parameter(HelpMessage = "Enable email notifications")]
-    [switch]$EnableEmail
-    ,
+    [switch]$EnableEmail,
+    
     [Parameter(HelpMessage = "Email address for notifications")]
     [ValidatePattern('^[^@\s]+@[^@\s]+\.[^@\s]+$')]
-    [string]$EmailTo
-    ,
+    [string]$EmailTo,
+    
     [Parameter(HelpMessage = "SMTP server for email notifications")]
-    [string]$SMTPServer = "smtp.gmail.com"
-    ,
+    [string]$SMTPServer = "smtp.gmail.com",
+    
     [Parameter(HelpMessage = "SMTP username for authentication")]
-    [string]$SMTPUsername
-    ,
-    [Parameter(HelpMessage = "Memory limit in MB before triggering garbage collection")]
-    [ValidateRange(50, 2048)]
-    [int]$MemoryLimitMB = 200
-    ,
+    [string]$SMTPUsername,
+    
+    [Parameter(HelpMessage = "Memory limit in MB for the scanner process (0 = auto: 25% of physical RAM)")]
+    [ValidateRange(0, 65536)]
+    [int]$MemoryLimitMB = 0,
+
+    [Parameter(HelpMessage = "Number of ports probed concurrently per host (1-64)")]
+    [ValidateRange(1, 64)]
+    [int]$PortConcurrency = 16,
+    
     [Parameter(HelpMessage = "Enable verbose output")]
-    [switch]$VerboseOutput
-    ,
+    [switch]$VerboseOutput,
+    
     [Parameter(HelpMessage = "Enable interactive mode for prompts")]
-    [switch]$Interactive
-    ,
-    [Parameter(HelpMessage = "Number of ARP probes per alive host for duplicate-IP detection (1-12)")]
-    [ValidateRange(1, 12)]
-    [int]$MaxProbes = 12
+    [switch]$Interactive,
+
+    [Parameter(HelpMessage = "Maximum retry attempts per host/port probe (1-20)")]
+    [ValidateRange(1, 20)]
+    [int]$MaxRetries = 3,
+
+    [Parameter(HelpMessage = "ARP requests per address in the IP conflict check (0 = off)")]
+    [ValidateRange(0, 20)]
+    [int]$ArpRounds = 3
 )
-
-# Unified port list for all scanning and discovery functions (with protocol and service name)
-$Global:UnifiedPorts = @(
-    @{ Port = 21; Protocol = "TCP"; Service = "FTP" },
-    @{ Port = 22; Protocol = "TCP"; Service = "SSH" },
-    @{ Port = 23; Protocol = "TCP"; Service = "Telnet" },
-    @{ Port = 25; Protocol = "TCP"; Service = "SMTP" },
-    @{ Port = 53; Protocol = "UDP"; Service = "DNS" },
-    @{ Port = 53; Protocol = "TCP"; Service = "DNS" },
-    @{ Port = 67; Protocol = "UDP"; Service = "DHCP" },
-    @{ Port = 80; Protocol = "TCP"; Service = "HTTP" },
-    @{ Port = 110; Protocol = "TCP"; Service = "POP3" },
-    @{ Port = 123; Protocol = "UDP"; Service = "NTP" },
-    @{ Port = 135; Protocol = "TCP"; Service = "RPC" },
-    @{ Port = 139; Protocol = "TCP"; Service = "NetBIOS" },
-    @{ Port = 143; Protocol = "TCP"; Service = "IMAP" },
-    @{ Port = 161; Protocol = "UDP"; Service = "SNMP" },
-    @{ Port = 389; Protocol = "TCP"; Service = "LDAP" },
-    @{ Port = 389; Protocol = "UDP"; Service = "LDAP" },
-    @{ Port = 443; Protocol = "TCP"; Service = "HTTPS" },
-    @{ Port = 445; Protocol = "TCP"; Service = "SMB" },
-    @{ Port = 993; Protocol = "TCP"; Service = "IMAPS" },
-    @{ Port = 995; Protocol = "TCP"; Service = "POP3S" },
-    @{ Port = 1035; Protocol = "TCP"; Service = "Custom/Unknown" },
-    @{ Port = 1433; Protocol = "TCP"; Service = "SQL Server" },
-    @{ Port = 1521; Protocol = "TCP"; Service = "Oracle" },
-    @{ Port = 3306; Protocol = "TCP"; Service = "MySQL" },
-    @{ Port = 3389; Protocol = "TCP"; Service = "RDP" },
-    @{ Port = 37777; Protocol = "TCP"; Service = "Dahua" },
-    @{ Port = 5432; Protocol = "TCP"; Service = "PostgreSQL" },
-    @{ Port = 5900; Protocol = "TCP"; Service = "VNC" },
-    @{ Port = 6379; Protocol = "TCP"; Service = "Redis" },
-    @{ Port = 8080; Protocol = "TCP"; Service = "HTTP-Alt" },
-    @{ Port = 8443; Protocol = "TCP"; Service = "HTTPS-Alt" },
-    @{ Port = 27017; Protocol = "TCP"; Service = "MongoDB" }
-)
-
-if (-not $Ports -or $Ports.Count -eq 0) {
-    $Ports = $Global:UnifiedPorts
-}
-elseif ($Ports[0] -is [int]) {
-    $Ports = $Ports | ForEach-Object { @{ Port = $_; Protocol = "TCP" } }
-}
-elseif ($Ports[0] -is [hashtable] -and $Ports[0].ContainsKey('Port') -and $Ports[0].ContainsKey('Protocol')) {
-    # Already correct format, do nothing
-}
-elseif ($Ports -is [hashtable] -and $Ports.ContainsKey('Port') -and $Ports.ContainsKey('Protocol')) {
-    $Ports = @($Ports)
-}
-else {
-    throw "Invalid -Ports parameter: must be an array of integers or array of @{ Port = <int>; Protocol = <string> } hashtables."
-}
-
-# Update all references to Normalize-PortList to ConvertTo-PortList
-
-function ConvertTo-PortList {
-    param(
-        [Parameter(Mandatory = $false)]
-        [object[]]$PortList
-    )
-    if (-not $PortList -or $PortList.Count -eq 0) {
-        return @($Global:UnifiedPorts)
-    }
-    elseif ($PortList[0] -is [int]) {
-        return $PortList | ForEach-Object { @{ Port = $_; Protocol = "TCP" } }
-    }
-    elseif ($PortList[0] -is [hashtable] -and $PortList[0].ContainsKey('Port') -and $PortList[0].ContainsKey('Protocol')) {
-        return $PortList
-    }
-    elseif ($PortList -is [hashtable] -and $PortList.ContainsKey('Port') -and $PortList.ContainsKey('Protocol')) {
-        return @($PortList)
-    }
-    else {
-        throw "Invalid PortList: must be an array of integers or array of @{ Port = <int>; Protocol = <string> } hashtables."
-    }
-}
 
 # Load required assemblies for HTML encoding
-try { Add-Type -AssemblyName System.Web -ErrorAction Stop } catch { }
+Add-Type -AssemblyName System.Web
 
 # Script-level variables for interactive mode
 $script:NetworkRange = if ([string]::IsNullOrWhiteSpace($NetworkRange)) { $null } else { $NetworkRange }
 $script:EnablePortScanning = $true
 $script:EnableServiceDetection = $true
 
+# Resolve automatic memory limit (25% of physical RAM, clamped to 512-16384 MB)
+if ($MemoryLimitMB -le 0) {
+    $MemoryLimitMB = 2048
+    try {
+        $totalRamKB = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).TotalVisibleMemorySize
+        $MemoryLimitMB = [int][math]::Min(16384, [math]::Max(512, [math]::Round($totalRamKB / 1024 * 0.25)))
+    }
+    catch { }
+}
+
+# Ask for the network name before anything else, unless -NetworkName was given
+if (-not $PSBoundParameters.ContainsKey('NetworkName')) {
+    try { $NetworkName = Read-Host "Enter the name of the network you want to scan (leave empty for none)" }
+    catch { $NetworkName = '' }   # no console, e.g. a scheduled task
+}
+# Keep only characters that are safe in a file name ([ and ] act as wildcards in PowerShell paths)
+$safeNetworkName = "$NetworkName".Trim() -replace '[\x00-\x1f<>:"/\\|?*\[\]]', '_'
+if ($safeNetworkName.Length -gt 60) { $safeNetworkName = $safeNetworkName.Substring(0, 60) }
+$safeNetworkName = $safeNetworkName.Trim(' ', '.')
+$script:FilePrefix = if ($safeNetworkName) { "${safeNetworkName}_" } else { '' }
+
+# Single timestamp so log/report/CSV file names always match
+$script:RunStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+
 # Global script variables
 $Global:ScriptConfig = @{
     StartTime                 = Get-Date
-    LogFile                   = Join-Path $OutputPath "NetworkScan_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
-    ReportFile                = Join-Path $OutputPath "NetworkScan_Report_$(Get-Date -Format 'yyyyMMdd_HHmmss').html"
+    LogFile                   = Join-Path $OutputPath "$($script:FilePrefix)NetworkScan_$($script:RunStamp).log"
+    ReportFile                = Join-Path $OutputPath "$($script:FilePrefix)NetworkScan_Report_$($script:RunStamp).html"
     TotalHosts                = 0
     ScannedHosts              = 0
     LiveHosts                 = 0
     TotalOpenPorts            = 0
-    IPConflicts               = 0
-    DuplicateIPConflicts      = 0
     ProcessId                 = $PID
     EnablePerformanceCounters = $true
     MemoryMonitor             = $null
     MemoryTimer               = $null
     PerformanceProfiler       = $null
+    ArpReason                 = $null    # why the active ARP check is missing or partial
+    ConflictEvents            = @()
 }
 
-# Service port mapping (auto-generated from $Global:UnifiedPorts, TCP only by default)
-$Global:ServicePorts = @{}
-foreach ($entry in $Global:UnifiedPorts) {
-    if ($entry.Protocol -eq 'TCP' -and -not $Global:ServicePorts.ContainsKey($entry.Port)) {
-        $Global:ServicePorts[$entry.Port] = $entry.Service
-    }
+# Common service ports mapping (expanded)
+$Global:ServicePorts = @{
+    21    = "FTP"
+    22    = "SSH"
+    23    = "Telnet"
+    25    = "SMTP"
+    53    = "DNS"
+    67    = "DHCP"
+    69    = "TFTP"
+    80    = "HTTP"
+    110   = "POP3"
+    123   = "NTP"
+    135   = "RPC"
+    137   = "NetBIOS-NS"
+    139   = "NetBIOS"
+    143   = "IMAP"
+    161   = "SNMP"
+    162   = "SNMP-Trap"
+    389   = "LDAP"
+    443   = "HTTPS"
+    445   = "SMB"
+    465   = "SMTPS"
+    500   = "IKE/IPSec"
+    587   = "SMTP-Submission"
+    636   = "LDAPS"
+    993   = "IMAPS"
+    995   = "POP3S"
+    1433  = "SQL Server"
+    1521  = "Oracle DB"
+    1723  = "PPTP VPN"
+    2049  = "NFS"
+    3000  = "HTTP-Dev"
+    3128  = "Squid Proxy"
+    3306  = "MySQL"
+    3389  = "RDP"
+    4444  = "Metasploit"
+    4848  = "GlassFish Admin"
+    5000  = "HTTP-Alt"
+    5001  = "HTTPS-Alt"
+    5432  = "PostgreSQL"
+    5800  = "VNC-Web"
+    5900  = "VNC"
+    5985  = "WinRM HTTP"
+    5986  = "WinRM HTTPS"
+    6000  = "X11"
+    6379  = "Redis"
+    6443  = "Kubernetes API"
+    7001  = "WebLogic"
+    8000  = "HTTP-Alt2"
+    8008  = "HTTP-Alt3"
+    8009  = "AJP"
+    8080  = "HTTP-Proxy"
+    8161  = "ActiveMQ Web"
+    8180  = "HTTP-Alt4"
+    8443  = "HTTPS-Alt"
+    8888  = "Jupyter/HTTP"
+    9000  = "PHP-FPM/SonarQube"
+    9090  = "Prometheus/Cockpit"
+    9100  = "Printer/JetDirect"
+    9101  = "Bacula File Daemon"
+    9200  = "Elasticsearch"
+    9300  = "Elasticsearch Transport"
+    9418  = "Git"
+    9999  = "HTTP-Alt5"
+    10000 = "Webmin"
+    11211 = "Memcached"
+    15672 = "RabbitMQ Management"
+    27017 = "MongoDB"
+    37777 = "Dahua DVR/NVR"
+    61616 = "ActiveMQ"
 }
 
 # Host discovery methods
@@ -278,14 +343,112 @@ enum HostStatus {
     TimedOut
 }
 
-# ...existing code...
-
 # Log levels
 enum LogLevel {
     INFO
     WARNING
     ERROR
     DEBUG
+}
+
+function ConvertTo-NormalizedMAC {
+    <#
+    .SYNOPSIS
+        Normalize MAC addresses to uppercase colon-separated format
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [AllowNull()]
+        [string]$MACAddress
+    )
+
+    if ([string]::IsNullOrWhiteSpace($MACAddress)) {
+        return $null
+    }
+
+    $clean = ($MACAddress.Trim() -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+    if ($clean.Length -ne 12) {
+        return $null
+    }
+
+    # Placeholder/broadcast addresses (incomplete or stale neighbor entries) are not real devices
+    if ($clean -eq '000000000000' -or $clean -eq 'FFFFFFFFFFFF') {
+        return $null
+    }
+
+    $pairs = for ($i = 0; $i -lt $clean.Length; $i += 2) {
+        $clean.Substring($i, 2)
+    }
+
+    return ($pairs -join ':')
+}
+
+function Get-NetworkAnomalySummary {
+    <#
+    .SYNOPSIS
+        Build reusable MAC/IP anomaly maps from scan results
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [array]$Results
+    )
+
+    $macToIPs = [ordered]@{}
+    $ipToMACs = [ordered]@{}
+
+    foreach ($result in $Results) {
+        if (-not $result) {
+            continue
+        }
+
+        $ipAddress = $result.IPAddress
+        if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+            continue
+        }
+
+        $normalizedMacs = @()
+        if ($result.ObservedMACs) {
+            $normalizedMacs = @(
+                $result.ObservedMACs |
+                ForEach-Object { ConvertTo-NormalizedMAC -MACAddress $_ } |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                Sort-Object -Unique
+            )
+        }
+        elseif ($result.MACAddress) {
+            $normalized = ConvertTo-NormalizedMAC -MACAddress $result.MACAddress
+            if ($normalized) {
+                $normalizedMacs = @($normalized)
+            }
+        }
+
+        if (-not $ipToMACs.Contains($ipAddress)) {
+            $ipToMACs[$ipAddress] = [System.Collections.Generic.List[string]]::new()
+        }
+
+        foreach ($mac in $normalizedMacs) {
+            if (-not $macToIPs.Contains($mac)) {
+                $macToIPs[$mac] = [System.Collections.Generic.List[string]]::new()
+            }
+
+            if ($ipAddress -notin $macToIPs[$mac]) {
+                $macToIPs[$mac].Add($ipAddress)
+            }
+
+            if ($mac -notin $ipToMACs[$ipAddress]) {
+                $ipToMACs[$ipAddress].Add($mac)
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        MacToIPs         = $macToIPs
+        IPToMACs         = $ipToMACs
+        MultiIPDevices   = @($macToIPs.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 } | Sort-Object Key)
+        DuplicateIPHosts = @($ipToMACs.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 } | Sort-Object Key)
+    }
 }
 
 #endregion
@@ -396,7 +559,15 @@ PowerShell Version: $($PSVersionTable.PSVersion)
 ================================================================================
 
 "@
+        # Preserve anything logged before initialization (e.g. interactive setup) below the header
+        $earlyEntries = $null
+        if (Test-Path -Path $Global:ScriptConfig.LogFile) {
+            $earlyEntries = Get-Content -Path $Global:ScriptConfig.LogFile -Raw -ErrorAction SilentlyContinue
+        }
         Set-Content -Path $Global:ScriptConfig.LogFile -Value $logHeader
+        if ($earlyEntries) {
+            Add-Content -Path $Global:ScriptConfig.LogFile -Value $earlyEntries.TrimEnd()
+        }
         Write-Log "Logging system initialized. Log file: $($Global:ScriptConfig.LogFile)"
     }
     catch {
@@ -412,7 +583,7 @@ function Start-PerformanceMonitoring {
     [CmdletBinding()]
     param(
         [Parameter()]
-        [int]$MemoryLimitMB = 4096  # Default to 4GB, can be overridden by user
+        [int]$MemoryLimitMB = 4096
     )
     
     try {
@@ -426,33 +597,38 @@ function Start-PerformanceMonitoring {
         $timer.Interval = 5000  # 5 seconds
         $timer.AutoReset = $true
         
-        # Capture PID and memory limit in MessageData hashtable ($using: is not valid in timer event callbacks)
-        $monitorData = @{ ProcessId = $Global:ScriptConfig.ProcessId; MemoryLimitMB = $MemoryLimitMB }
+        # Capture PID into a local variable before registering the event
+        # ($using: is NOT valid in Register-ObjectEvent action blocks)
+        $capturedPID = $Global:ScriptConfig.ProcessId
 
         # Register the event handler
-        $Global:ScriptConfig.MemoryMonitor = Register-ObjectEvent -InputObject $timer -EventName Elapsed -Action {
+        # Shared (by reference) with the event action so the peak can be read back afterwards
+        $Global:ScriptConfig.MemoryStats = [hashtable]::Synchronized(@{ PID = $capturedPID; Limit = $MemoryLimitMB; PeakMB = 0 })
+        $Global:ScriptConfig.MemoryMonitor = Register-ObjectEvent -InputObject $timer -EventName Elapsed -MessageData $Global:ScriptConfig.MemoryStats -Action {
             try {
-                $process = Get-Process -Id $Event.MessageData.ProcessId -ErrorAction SilentlyContinue
+                $data = $Event.MessageData
+                $process = Get-Process -Id $data.PID -ErrorAction SilentlyContinue
                 if ($process) {
                     $memoryUsageMB = [math]::Round($process.WorkingSet64 / 1MB, 2)
-                    $memoryLimit = $Event.MessageData.MemoryLimitMB
-                    
+                    if ($memoryUsageMB -gt $data.PeakMB) { $data.PeakMB = $memoryUsageMB }
+                    $memoryLimit = $data.Limit
+
                     if ($memoryUsageMB -gt $memoryLimit) {
                         Write-Warning "Memory usage (${memoryUsageMB}MB) exceeds limit (${memoryLimit}MB)"
-                        
+
                         # Trigger garbage collection
                         [System.GC]::Collect()
                         [System.GC]::WaitForPendingFinalizers()
                         [System.GC]::Collect()
-                        
-                        Write-Log "Forced garbage collection due to high memory usage: ${memoryUsageMB}MB" -Level ([LogLevel]::WARNING)
+
+                        Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [WARNING] Forced garbage collection due to high memory usage: ${memoryUsageMB}MB"
                     }
                 }
             }
             catch {
-                Write-Log "Memory monitoring error: $($_.Exception.Message)" -Level ([LogLevel]::ERROR)
+                Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [ERROR] Memory monitoring error: $($_.Exception.Message)"
             }
-        } -MessageData $monitorData
+        }
         
         # Store the timer reference
         $Global:ScriptConfig.MemoryTimer = $timer
@@ -489,6 +665,9 @@ function Stop-PerformanceMonitoring {
             Unregister-Event -SourceIdentifier $Global:ScriptConfig.MemoryMonitor.Name -ErrorAction SilentlyContinue
             $Global:ScriptConfig.MemoryMonitor = $null
             
+            if ($Global:ScriptConfig.MemoryStats) {
+                Write-Log "Peak scanner memory (working set): $($Global:ScriptConfig.MemoryStats.PeakMB) MB of $($Global:ScriptConfig.MemoryStats.Limit) MB limit" -Level ([LogLevel]::INFO)
+            }
             Write-Log "Performance monitoring stopped" -Level ([LogLevel]::INFO)
         }
     }
@@ -551,24 +730,29 @@ function Test-SystemInformation {
         Write-Log "CIM Method: SUCCESS" -Level ([LogLevel]::INFO)
         Write-Log "  - CPU Cores: $($cpu.NumberOfLogicalProcessors)" -Level ([LogLevel]::INFO)
         Write-Log "  - Free Memory: $([math]::Round($os.FreePhysicalMemory / 1024))MB" -Level ([LogLevel]::INFO)
-        Write-Log "  - Total Memory: $([math]::Round($os.TotalPhysicalMemory / 1024 / 1024))MB" -Level ([LogLevel]::INFO)
+        Write-Log "  - Total Memory: $([math]::Round($os.TotalVisibleMemorySize / 1024))MB" -Level ([LogLevel]::INFO)
     }
     catch {
         Write-Log "CIM Method: FAILED - $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
     }
-    
-    # Test Method 2: WMI
-    try {
-        $cpu = Get-WmiObject -Class Win32_ComputerSystem -ErrorAction Stop
-        $os = Get-WmiObject -Class Win32_OperatingSystem -ErrorAction Stop
-        
-        Write-Log "WMI Method: SUCCESS" -Level ([LogLevel]::INFO)
-        Write-Log "  - CPU Cores: $($cpu.NumberOfLogicalProcessors)" -Level ([LogLevel]::INFO)
-        Write-Log "  - Free Memory: $([math]::Round($os.FreePhysicalMemory / 1024))MB" -Level ([LogLevel]::INFO)
-        Write-Log "  - Total Memory: $([math]::Round($os.TotalPhysicalMemory / 1024 / 1024))MB" -Level ([LogLevel]::INFO)
+
+    # Test Method 2: WMI (Windows PowerShell 5.1 only - Get-WmiObject was removed in PowerShell 6+)
+    if (Get-Command -Name Get-WmiObject -ErrorAction SilentlyContinue) {
+        try {
+            $cpu = Get-WmiObject -Class Win32_ComputerSystem -ErrorAction Stop
+            $os = Get-WmiObject -Class Win32_OperatingSystem -ErrorAction Stop
+
+            Write-Log "WMI Method: SUCCESS" -Level ([LogLevel]::INFO)
+            Write-Log "  - CPU Cores: $($cpu.NumberOfLogicalProcessors)" -Level ([LogLevel]::INFO)
+            Write-Log "  - Free Memory: $([math]::Round($os.FreePhysicalMemory / 1024))MB" -Level ([LogLevel]::INFO)
+            Write-Log "  - Total Memory: $([math]::Round($os.TotalVisibleMemorySize / 1024))MB" -Level ([LogLevel]::INFO)
+        }
+        catch {
+            Write-Log "WMI Method: FAILED - $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
+        }
     }
-    catch {
-        Write-Log "WMI Method: FAILED - $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
+    else {
+        Write-Log "WMI Method: SKIPPED (Get-WmiObject not available in this PowerShell version)" -Level ([LogLevel]::DEBUG)
     }
     
     # Test Method 3: Environment Variables
@@ -605,7 +789,7 @@ function Test-SystemInformation {
     )
     
     foreach ($scenario in $testScenarios) {
-        $threads = Get-OptimalThreadCount -DefaultThreads 500 -TotalTargets $scenario.Targets
+        $threads = Get-OptimalThreadCount -TotalTargets $scenario.Targets -Quiet
         Write-Log "  - $($scenario.Description): $threads threads" -Level ([LogLevel]::INFO)
     }
     
@@ -629,12 +813,20 @@ function Get-LocalNetworkRange {
         
         # Get active network adapters with IP addresses
         $activeAdapters = Get-NetAdapter | Where-Object { $_.Status -eq "Up" -and $_.Virtual -eq $false }
+
+        # Prefer the adapter that carries the default route
+        $routeOrder = @(Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
+            Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | ForEach-Object { $_.InterfaceIndex })
+        $activeAdapters = @($activeAdapters | Sort-Object {
+                $position = [array]::IndexOf($routeOrder, $_.InterfaceIndex)
+                if ($position -lt 0) { [int]::MaxValue } else { $position }
+            })
         
         foreach ($adapter in $activeAdapters) {
             try {
                 # Get IP configuration for this adapter
                 $ipConfig = Get-NetIPAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | 
-                Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" }
+                Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixLength -ge 8 -and $_.PrefixLength -le 30 }
                 
                 if ($ipConfig) {
                     foreach ($config in $ipConfig) {
@@ -770,7 +962,7 @@ function Initialize-InteractiveSession {
     try {
         Write-Host "`n" -NoNewline
         Write-Host "================================================================================================" -ForegroundColor Cyan
-        Write-Host "                          Enhanced Network Scanner v2.0 - Interactive Setup" -ForegroundColor White
+        Write-Host "                          Enhanced Network Scanner v2.3 - Interactive Setup" -ForegroundColor White
         Write-Host "================================================================================================" -ForegroundColor Cyan
         Write-Host ""
         
@@ -779,13 +971,20 @@ function Initialize-InteractiveSession {
             $autoDetectedRange = Get-LocalNetworkRange
             $networkInput = Get-UserInput -Prompt "Enter network range to scan (CIDR notation)" -DefaultValue $autoDetectedRange
             
-            # Validate network range format
-            if ($networkInput -match '^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$') {
+            # Validate network range format (must be valid CIDR /8-/30 with octets 0-255)
+            $validRange = $false
+            if ($networkInput -match '^(\d{1,3}\.){3}\d{1,3}\/(\d{1,2})$') {
+                $cidr = [int]$Matches[2]
+                $octets = $networkInput.Split('/')[0].Split('.')
+                $validOctets = ($octets | Where-Object { [int]$_ -gt 255 }).Count -eq 0
+                $validRange = ($cidr -ge 8 -and $cidr -le 30 -and $validOctets)
+            }
+            if ($validRange) {
                 $script:NetworkRange = $networkInput
                 Write-Host "✓ Network range set to: $script:NetworkRange" -ForegroundColor Green
             }
             else {
-                Write-Host "✗ Invalid network range format. Using auto-detected: $autoDetectedRange" -ForegroundColor Red
+                Write-Host "✗ Invalid network range (must be valid CIDR /8-/30 with octets 0-255). Using auto-detected: $autoDetectedRange" -ForegroundColor Red
                 $script:NetworkRange = $autoDetectedRange
             }
         }
@@ -836,8 +1035,6 @@ function Initialize-InteractiveSession {
             Write-Host "✗ Service detection disabled (requires port scanning)" -ForegroundColor Gray
         }
         
-        # ...existing code...
-        
         # Summary
         Write-Host "`n" -NoNewline
         Write-Host "================================================================================================" -ForegroundColor Cyan
@@ -847,9 +1044,7 @@ function Initialize-InteractiveSession {
         Write-Host "Total Hosts:             $($hostList.Count)" -ForegroundColor White
         Write-Host "Port Scanning:           $(if ($script:EnablePortScanning) { 'Enabled' } else { 'Disabled' })" -ForegroundColor $(if ($script:EnablePortScanning) { 'Green' } else { 'Yellow' })
         Write-Host "Service Detection:       $(if ($script:EnableServiceDetection) { 'Enabled' } else { 'Disabled' })" -ForegroundColor $(if ($script:EnableServiceDetection) { 'Green' } else { 'Yellow' })
-        # ...existing code...
-        $portsDisplay = ($Ports | ForEach-Object { if ($_ -is [hashtable]) { "$($_.Protocol):$($_.Port)" } else { $_ } }) -join ', '
-        Write-Host "Ports to Scan:           $portsDisplay" -ForegroundColor White
+        Write-Host "Ports to Scan:           $($Ports -join ', ')" -ForegroundColor White
         Write-Host "Discovery Method:        $Discovery" -ForegroundColor White
         Write-Host "Output Directory:        $OutputPath" -ForegroundColor White
         Write-Host "================================================================================================" -ForegroundColor Cyan
@@ -898,1433 +1093,573 @@ function Get-NetworkHosts {
         $networkBytes = [System.Net.IPAddress]::Parse($network).GetAddressBytes()
         [Array]::Reverse($networkBytes)
         $networkInt = [System.BitConverter]::ToUInt32($networkBytes, 0)
-        
+
+        # Align to the real network address (e.g. 192.168.1.50/24 -> 192.168.1.0/24)
+        $maskInt = [uint32](([uint64]4294967295 -shl (32 - $cidr)) -band [uint64]4294967295)
+        $alignedInt = [uint32]($networkInt -band $maskInt)
+        if ($alignedInt -ne $networkInt) {
+            $alignedBytes = [System.BitConverter]::GetBytes($alignedInt)
+            [Array]::Reverse($alignedBytes)
+            $alignedIP = [System.Net.IPAddress]::new($alignedBytes).ToString()
+            Write-Log "Network address $network is not aligned to /$cidr - using $alignedIP/$cidr" -Level ([LogLevel]::WARNING)
+            $networkInt = $alignedInt
+        }
+
         $hostBits = 32 - $cidr
         $hostCount = [Math]::Pow(2, $hostBits) - 2  # Exclude network and broadcast
-        
-        $hosts = @()
+
+        if ($hostCount -gt 65534) {
+            Write-Log "Large scan range: $hostCount hosts ($NetworkRange). This may take a very long time and use significant memory. Consider using a more specific CIDR range." -Level ([LogLevel]::WARNING)
+        }
+
+        $hosts = [System.Collections.Generic.List[string]]::new()
         for ($i = 1; $i -le $hostCount; $i++) {
             $hostInt = $networkInt + $i
             $hostBytes = [System.BitConverter]::GetBytes($hostInt)
             [Array]::Reverse($hostBytes)
             $hostIP = [System.Net.IPAddress]::new($hostBytes)
-            $hosts += $hostIP.ToString()
+            $hosts.Add($hostIP.ToString())
         }
         
         $Global:ScriptConfig.TotalHosts = $hosts.Count
         Write-Log "Generated $($hosts.Count) host addresses for scanning" -Level ([LogLevel]::INFO)
         
-        return $hosts
+        return $hosts.ToArray()
     }
     catch {
         Invoke-ErrorHandler -Operation "Generate Network Hosts" -ErrorRecord $_ -Fatal
     }
 }
 
-function Test-HostConnectivity {
+#endregion
+
+#region 3.5. ARP CONFLICT SURVEY
+<#
+The Windows neighbor cache keeps a single MAC per IP and adapter, so it cannot show two devices
+answering for the same address. This region sends ARP requests through Npcap and records EVERY
+reply. It only reads what devices announce; it never sends replies on behalf of another host.
+#>
+
+function Initialize-ArpEngine {
     <#
     .SYNOPSIS
-        Enhanced host connectivity testing with multiple discovery methods
+        Load Npcap and compile the ARP helper. Returns $null on success, otherwise the reason it is unavailable
     #>
     [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$IPAddress,
-        
-        [Parameter()]
-        [int]$TimeoutMs = 2000,
-        
-        [Parameter()]
-        [int]$MaxRetries = 2,
-        
-        [Parameter()]
-        [DiscoveryMethod]$Method = [DiscoveryMethod]::Both,
-        
-        [Parameter()]
-        [object[]]$CommonPorts = $Global:UnifiedPorts
-    )
-    
-    $result = @{
-        IPAddress    = $IPAddress
-        IsAlive      = $false
-        ResponseTime = 0
-        Error        = $null
-        Status       = [HostStatus]::Unknown
-        Method       = "None"
-        Details      = @()
-    }
-    
-    # Extract port numbers if CommonPorts is array of hashtables
-    $portNumbers = $CommonPorts | ForEach-Object {
-        if ($_ -is [hashtable] -and $_.ContainsKey('Port')) { $_.Port } else { $_ }
-    }
+    param()
+
     try {
-        Write-Log "Testing connectivity for $IPAddress using method: $Method" -Level ([LogLevel]::DEBUG)
-        switch ($Method) {
-            ([DiscoveryMethod]::ICMP) {
-                $result = Test-ICMPConnectivity -IPAddress $IPAddress -TimeoutMs $TimeoutMs -MaxRetries $MaxRetries
-            }
-            ([DiscoveryMethod]::TCP) {
-                $result = Test-TCPConnectivity -IPAddress $IPAddress -TimeoutMs $TimeoutMs -CommonPorts $portNumbers
-            }
-            ([DiscoveryMethod]::Both) {
-                # Try ICMP first (faster)
-                $icmpResult = Test-ICMPConnectivity -IPAddress $IPAddress -TimeoutMs $TimeoutMs -MaxRetries $MaxRetries
-                if ($icmpResult.IsAlive) {
-                    $result = $icmpResult
-                    $result.Details += "ICMP ping successful"
-                }
-                else {
-                    # ICMP failed, try TCP probes
-                    Write-Log "ICMP failed for $IPAddress, attempting TCP discovery..." -Level ([LogLevel]::DEBUG)
-                    $tcpResult = Test-TCPConnectivity -IPAddress $IPAddress -TimeoutMs ($TimeoutMs / 2) -CommonPorts ($portNumbers[0..([Math]::Min(4, $portNumbers.Count - 1))])  # Test fewer ports for speed
-                    if ($tcpResult.IsAlive) {
-                        $result = $tcpResult
-                        $result.Details += "ICMP blocked, TCP probe successful"
-                    }
-                    else {
-                        $result = $icmpResult  # Return ICMP result with failure details
-                        $result.Details += "Both ICMP and TCP probes failed"
-                        $result.Status = [HostStatus]::NotResponding
-                    }
-                }
-            }
-            ([DiscoveryMethod]::Aggressive) {
-                $result = Test-AggressiveDiscovery -IPAddress $IPAddress -TimeoutMs $TimeoutMs -CommonPorts $portNumbers
-            }
+        if (-not ('NetScanArp.Engine' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace NetScanArp
+{
+    public static class Engine
+    {
+        [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr LoadLibraryEx(string path, IntPtr reserved, uint flags);
+
+        const string Lib = "wpcap.dll";
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+        static extern IntPtr pcap_open_live(string device, int snaplen, int promisc, int timeoutMs, StringBuilder err);
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        static extern void pcap_close(IntPtr p);
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        static extern int pcap_sendpacket(IntPtr p, byte[] buf, int size);
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        static extern int pcap_next_ex(IntPtr p, out IntPtr header, out IntPtr data);
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+        static extern int pcap_compile(IntPtr p, ref BpfProgram prog, string filter, int optimize, uint mask);
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        static extern int pcap_setfilter(IntPtr p, ref BpfProgram prog);
+        [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+        static extern void pcap_freecode(ref BpfProgram prog);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BpfProgram { public uint Length; public IntPtr Instructions; }
+
+        public static void Load()
+        {
+            string path = Path.Combine(Environment.SystemDirectory, "Npcap\\wpcap.dll");
+            if (!File.Exists(path)) throw new FileNotFoundException("Npcap is not installed (https://npcap.com)");
+            // 8 = LOAD_WITH_ALTERED_SEARCH_PATH, so Packet.dll is found next to wpcap.dll
+            if (LoadLibraryEx(path, IntPtr.Zero, 8) == IntPtr.Zero)
+                throw new InvalidOperationException("Npcap could not be loaded (error " + Marshal.GetLastWin32Error() + ")");
         }
-        # Log discovery result
-        Write-Log "Host discovery result for $IPAddress`: Status=$($result.Status), Method=$($result.Method), ResponseTime=$($result.ResponseTime)ms" -Level ([LogLevel]::DEBUG)
+
+        // Record the sender IP/MAC announced by an ARP frame. Returns false if the frame is not relevant.
+        public static bool Record(byte[] f, HashSet<string> wanted, Dictionary<string, List<string>> seen)
+        {
+            if (f.Length < 42 || f[12] != 0x08 || f[13] != 0x06) return false;
+            if (f[14] != 0 || f[15] != 1 || f[16] != 0x08 || f[17] != 0 || f[18] != 6 || f[19] != 4) return false;
+            string ip = f[28] + "." + f[29] + "." + f[30] + "." + f[31];
+            if (!wanted.Contains(ip)) return false;
+            string mac = BitConverter.ToString(f, 22, 6).Replace('-', ':');
+            if (mac == "00:00:00:00:00:00" || mac == "FF:FF:FF:FF:FF:FF") return false;
+            List<string> macs;
+            if (!seen.TryGetValue(ip, out macs)) { macs = new List<string>(); seen[ip] = macs; }
+            if (!macs.Contains(mac)) macs.Add(mac);
+            return true;
+        }
+
+        public static byte[] BuildRequest(byte[] srcMac, string srcIp, string target)
+        {
+            byte[] f = new byte[60];
+            for (int i = 0; i < 6; i++) f[i] = 0xFF;
+            Buffer.BlockCopy(srcMac, 0, f, 6, 6);
+            f[12] = 0x08; f[13] = 0x06; f[15] = 1; f[16] = 0x08; f[18] = 6; f[19] = 4; f[21] = 1;
+            Buffer.BlockCopy(srcMac, 0, f, 22, 6);
+            Buffer.BlockCopy(IPAddress.Parse(srcIp).GetAddressBytes(), 0, f, 28, 4);
+            Buffer.BlockCopy(IPAddress.Parse(target).GetAddressBytes(), 0, f, 38, 4);
+            return f;
+        }
+
+        static IntPtr Open(string device)
+        {
+            StringBuilder err = new StringBuilder(512);
+            IntPtr h = pcap_open_live(device, 128, 0, 20, err);
+            if (h == IntPtr.Zero) throw new InvalidOperationException("Cannot open adapter: " + err);
+            return h;
+        }
+
+        public static Dictionary<string, List<string>> Sweep(string device, byte[] srcMac, string srcIp,
+            string[] ownIps, string[] targets, int rounds, int lingerMs)
+        {
+            HashSet<string> wanted = new HashSet<string>(targets);
+            HashSet<string> own = new HashSet<string>(ownIps);
+            Dictionary<string, List<string>> seen = new Dictionary<string, List<string>>();
+            IntPtr rx = Open(device);
+            IntPtr tx = IntPtr.Zero;
+            Thread reader = null;
+            bool[] stop = new bool[1];
+            string[] readError = new string[1];
+            try
+            {
+                tx = Open(device);
+                BpfProgram prog = new BpfProgram();
+                if (pcap_compile(rx, ref prog, "arp", 1, 0) != 0) throw new InvalidOperationException("Cannot compile the ARP filter");
+                int set = pcap_setfilter(rx, ref prog);
+                pcap_freecode(ref prog);
+                if (set != 0) throw new InvalidOperationException("Cannot apply the ARP filter");
+
+                reader = new Thread(delegate()
+                {
+                    try
+                    {
+                        while (!Volatile.Read(ref stop[0]))
+                        {
+                            IntPtr h, d;
+                            int r = pcap_next_ex(rx, out h, out d);
+                            if (r < 0) { readError[0] = "capture stopped (" + r + ")"; break; }
+                            if (r == 0) continue;
+                            byte[] frame = new byte[Marshal.ReadInt32(h, 8)];
+                            Marshal.Copy(d, frame, 0, frame.Length);
+                            Record(frame, wanted, seen);
+                        }
+                    }
+                    catch (Exception ex) { readError[0] = ex.Message; }
+                });
+                reader.IsBackground = true;
+                reader.Start();
+
+                int failed = 0;
+                for (int round = 0; round < rounds; round++)
+                {
+                    for (int i = 0; i < targets.Length; i++)
+                    {
+                        // Own addresses use an ARP probe (sender 0.0.0.0) so another owner will answer
+                        byte[] req = BuildRequest(srcMac, own.Contains(targets[i]) ? "0.0.0.0" : srcIp, targets[i]);
+                        if (pcap_sendpacket(tx, req, req.Length) != 0) failed++;
+                        // About 200 requests per second, to stay gentle on switches
+                        if (i % 3 == 2) Thread.Sleep(15);
+                    }
+                    Thread.Sleep(lingerMs);
+                }
+                if (failed * 10 > targets.Length * rounds)
+                    throw new InvalidOperationException(failed + " ARP requests could not be sent");
+            }
+            finally
+            {
+                Volatile.Write(ref stop[0], true);
+                bool finished = reader == null || reader.Join(5000);
+                if (tx != IntPtr.Zero) pcap_close(tx);
+                if (finished) pcap_close(rx);
+                else readError[0] = "capture did not stop";
+            }
+            if (readError[0] != null) throw new InvalidOperationException("ARP " + readError[0]);
+            return seen;
+        }
+    }
+}
+'@
+        }
+        [NetScanArp.Engine]::Load()
+        return $null
     }
     catch {
-        $result.Error = $_.Exception.Message
-        $result.Status = [HostStatus]::Unknown
-        Write-Log "Host discovery failed for $IPAddress`: $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
+        $ex = $_.Exception
+        while ($ex.InnerException) { $ex = $ex.InnerException }
+        return $ex.Message
     }
-    
-    return $result
 }
 
-function Test-ICMPConnectivity {
+function ConvertTo-IPNumber {
+    param([string]$IP)
+    $p = $IP.Split('.')
+    return [int64]$p[0] * 16777216 + [int64]$p[1] * 65536 + [int64]$p[2] * 256 + [int64]$p[3]
+}
+
+function New-ArpSurvey {
     <#
     .SYNOPSIS
-        Test ICMP connectivity with detailed status reporting
+        Work out which local adapter reaches each target directly and prepare the ARP survey state
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$IPAddress,
-        
-        [Parameter()]
-        [int]$TimeoutMs = 2000,
-        
-        [Parameter()]
-        [int]$MaxRetries = 2
-    )
-    
-    $result = @{
-        IPAddress    = $IPAddress
-        IsAlive      = $false
-        ResponseTime = 0
-        Error        = $null
-        Status       = [HostStatus]::Unknown
-        Method       = "ICMP"
-        Details      = @()
-    }
-    
-    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
-        $ping = $null
-        try {
-            $ping = New-Object System.Net.NetworkInformation.Ping
-            $reply = $ping.Send($IPAddress, $TimeoutMs)
-            
-            switch ($reply.Status) {
-                "Success" {
-                    $result.IsAlive = $true
-                    $result.ResponseTime = $reply.RoundtripTime
-                    $result.Status = [HostStatus]::Alive
-                    $result.Details += "ICMP Echo Reply received in $($reply.RoundtripTime)ms"
-                    break
-                }
-                "TimedOut" {
-                    $result.Status = [HostStatus]::TimedOut
-                    $result.Details += "ICMP timeout (attempt $attempt/$MaxRetries)"
-                }
-                "DestinationNetworkUnreachable" {
-                    $result.Status = [HostStatus]::Unreachable
-                    $result.Error = "Network unreachable"
-                    break
-                }
-                "DestinationHostUnreachable" {
-                    $result.Status = [HostStatus]::Unreachable
-                    $result.Error = "Host unreachable"
-                    break
-                }
-                default {
-                    $result.Status = [HostStatus]::Filtered
-                    $result.Details += "ICMP blocked or filtered: $($reply.Status)"
-                }
-            }
-        }
-        catch {
-            if ($attempt -eq $MaxRetries) {
-                $result.Error = $_.Exception.Message
-                $result.Status = [HostStatus]::Unknown
-            }
-        }
-        finally {
-            if ($ping) { $ping.Dispose() }
-        }
-        
-        if ($result.IsAlive -or $result.Status -in @([HostStatus]::Unreachable)) {
-            break
-        }
-        
-        if ($attempt -lt $MaxRetries) {
-            Start-Sleep -Milliseconds 200
-        }
-    }
-    
-    return $result
-}
+        [string[]]$HostList,
 
-function Test-TCPConnectivity {
-    <#
-    .SYNOPSIS
-        Test TCP connectivity to common ports for host discovery
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$IPAddress,
-        
         [Parameter()]
-        [int]$TimeoutMs = 1000,
-        
-        [Parameter()]
-        [object[]]$CommonPorts
+        [int]$Rounds = 3
     )
-    
-    $result = @{
-        IPAddress    = $IPAddress
-        IsAlive      = $false
-        ResponseTime = 0
-        Error        = $null
-        Status       = [HostStatus]::NotResponding
-        Method       = "TCP"
-        Details      = @()
+
+    $survey = @{
+        Active         = $false
+        Reason         = $null
+        Rounds         = $Rounds
+        Plans          = @()
+        InterfaceIndex = @{}    # IP -> adapter index, on-link targets only
+        MACs           = @{}    # IP -> list of every MAC that announced it
+        Checked        = @{}    # IPs covered by a successful sweep
     }
-    
-    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    $openPorts = @()
-    
-    # Extract port numbers if CommonPorts is array of hashtables
-    $portNumbers = $CommonPorts | ForEach-Object {
-        if ($_ -is [hashtable] -and $_.ContainsKey('Port')) { $_.Port } else { $_ }
-    }
-    foreach ($port in $portNumbers) {
-        $tcpClient = $null
-        try {
-            $tcpClient = New-Object System.Net.Sockets.TcpClient
-            $connection = $tcpClient.BeginConnect($IPAddress, $port, $null, $null)
-            $wait = $connection.AsyncWaitHandle.WaitOne($TimeoutMs, $false)
-            
-            if ($wait) {
-                $tcpClient.EndConnect($connection)
-                $result.IsAlive = $true
-                $result.Status = [HostStatus]::Alive
-                $openPorts += $port
-                $result.Details += "TCP connection successful to port $port"
-                
-                # Found one open port, host is alive - can stop here for discovery
-                break
+
+    try {
+        $candidates = @(
+            Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+            Where-Object { "$($_.AddressState)" -eq 'Preferred' -and $_.PrefixLength -ge 8 -and $_.PrefixLength -le 30 -and $_.IPAddress -notlike '127.*' } |
+            ForEach-Object {
+                $adapter = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue
+                $mac = if ($adapter -and $adapter.Status -eq 'Up') { ConvertTo-NormalizedMAC -MACAddress $adapter.MacAddress }
+                if ($mac) {
+                    $size = [int64][math]::Pow(2, 32 - $_.PrefixLength)
+                    $number = ConvertTo-IPNumber $_.IPAddress
+                    $metric = (Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).InterfaceMetric
+                    [PSCustomObject]@{
+                        IP = $_.IPAddress; Prefix = $_.PrefixLength; Index = $_.InterfaceIndex; Metric = $metric
+                        Name = $adapter.Name; Guid = $adapter.InterfaceGuid; MAC = $mac
+                        First = $number - ($number % $size); Last = $number - ($number % $size) + $size - 1
+                        Targets = [System.Collections.Generic.List[string]]::new()
+                    }
+                }
+            } | Sort-Object @{ Expression = 'Prefix'; Descending = $true }, Metric
+        )
+
+        # Each target is checked through one adapter only, so two separate networks that use
+        # the same range (e.g. Wi-Fi and Ethernet) are never mixed
+        if ($candidates.Count -gt 0) {
+            foreach ($ip in $HostList) {
+                $number = ConvertTo-IPNumber $ip
+                foreach ($c in $candidates) {
+                    if ($number -ge $c.First -and $number -le $c.Last) {
+                        $c.Targets.Add($ip)
+                        $survey.InterfaceIndex[$ip] = $c.Index
+                        break
+                    }
+                }
             }
         }
-        catch {
-            # Connection failed - continue to next port
-        }
-        finally {
-            if ($tcpClient) {
-                $tcpClient.Close()
-                $tcpClient.Dispose()
-            }
+        $survey.Plans = @($candidates | Where-Object { $_.Targets.Count -gt 0 })
+
+        # This PC never appears in its own neighbor table
+        foreach ($c in $candidates) {
+            if ($survey.InterfaceIndex[$c.IP] -eq $c.Index) { Add-SurveyMAC -Survey $survey -IP $c.IP -MAC $c.MAC }
         }
     }
-    
-    $stopwatch.Stop()
-    $result.ResponseTime = $stopwatch.ElapsedMilliseconds
-    
-    if ($result.IsAlive) {
-        $result.Details += "Host discovered via TCP probe in $($result.ResponseTime)ms"
-        $result.Method = "TCP-$($openPorts -join ',')"
+    catch {
+        $survey.Reason = "local adapters could not be read: $($_.Exception.Message)"
+        return $survey
     }
+
+    if ($Rounds -le 0) { $survey.Reason = 'disabled with -ArpRounds 0' }
+    elseif ($survey.Plans.Count -eq 0) { $survey.Reason = 'the range is not directly connected to this PC (ARP does not cross routers)' }
     else {
-        $result.Details += "No TCP connections successful to common ports"
-        $result.Error = "All TCP probes failed"
+        $survey.Reason = Initialize-ArpEngine
+        $survey.Active = -not $survey.Reason
     }
-    
-    return $result
+    return $survey
 }
 
-function Test-AggressiveDiscovery {
+function Add-SurveyMAC {
+    param($Survey, [string]$IP, [string]$MAC)
+    if (-not $Survey.MACs.ContainsKey($IP)) { $Survey.MACs[$IP] = [System.Collections.Generic.List[string]]::new() }
+    if (-not $Survey.MACs[$IP].Contains($MAC)) { $Survey.MACs[$IP].Add($MAC) }
+}
+
+function Invoke-ArpSweep {
     <#
     .SYNOPSIS
-        Aggressive discovery using multiple techniques
+        Send ARP requests to every directly connected target and merge all replies into the survey
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$IPAddress,
-        
-        [Parameter()]
-        [int]$TimeoutMs = 2000,
-        
-        [Parameter()]
-        [object[]]$CommonPorts = $Global:UnifiedPorts
-    )
-    
-    $result = @{
-        IPAddress    = $IPAddress
-        IsAlive      = $false
-        ResponseTime = 0
-        Error        = $null
-        Status       = [HostStatus]::NotResponding
-        Method       = "Aggressive"
-        Details      = @()
-    }
-    
-    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    
-    # 1. Try ICMP first
-    $icmpResult = Test-ICMPConnectivity -IPAddress $IPAddress -TimeoutMs ($TimeoutMs / 3) -MaxRetries 1
-    if ($icmpResult.IsAlive) {
-        $result = $icmpResult
-        $result.Method = "Aggressive-ICMP"
-        $stopwatch.Stop()
-        $result.ResponseTime = $stopwatch.ElapsedMilliseconds
-        return $result
-    }
-    
-    # Extract port numbers if CommonPorts is array of hashtables
-    $portNumbers = $CommonPorts | ForEach-Object {
-        if ($_ -is [hashtable] -and $_.ContainsKey('Port')) { $_.Port } else { $_ }
-    }
-    # 2. Try TCP to more ports
-    $tcpResult = Test-TCPConnectivity -IPAddress $IPAddress -TimeoutMs ($TimeoutMs / 3) -CommonPorts $portNumbers
-    if ($tcpResult.IsAlive) {
-        $result = $tcpResult
-        $result.Method = "Aggressive-TCP"
-        $stopwatch.Stop()
-        $result.ResponseTime = $stopwatch.ElapsedMilliseconds
-        return $result
-    }
-    
-    # 3. Try UDP probes to common services
-    $udpResult = Test-UDPConnectivity -IPAddress $IPAddress -TimeoutMs ($TimeoutMs / 3)
-    if ($udpResult.IsAlive) {
-        $result = $udpResult
-        $result.Method = "Aggressive-UDP"
-        $stopwatch.Stop()
-        $result.ResponseTime = $stopwatch.ElapsedMilliseconds
-        return $result
-    }
-    
-    # 4. ARP table check for local network
-    if (Test-LocalNetwork -IPAddress $IPAddress) {
-        $arpResult = Test-ARPConnectivity -IPAddress $IPAddress
-        if ($arpResult.IsAlive) {
-            $result = $arpResult
-            $result.Method = "Aggressive-ARP"
-            $stopwatch.Stop()
-            $result.ResponseTime = $stopwatch.ElapsedMilliseconds
-            return $result
-        }
-    }
-    
-    $stopwatch.Stop()
-    $result.ResponseTime = $stopwatch.ElapsedMilliseconds
-    $result.Details += "All aggressive discovery methods failed"
-    $result.Error = "Host unresponsive to all probes"
-    
-    return $result
-}
+        $Survey,
 
-function Test-UDPConnectivity {
-    <#
-    .SYNOPSIS
-        Test UDP connectivity to common services
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$IPAddress,
-        
         [Parameter()]
-        [int]$TimeoutMs = 1000
+        [string]$Label = 'ARP check'
     )
-    
-    $result = @{
-        IPAddress    = $IPAddress
-        IsAlive      = $false
-        ResponseTime = 0
-        Error        = $null
-        Status       = [HostStatus]::NotResponding
-        Method       = "UDP"
-        Details      = @()
-    }
-    
-    # Use unified UDP ports for discovery
-    $udpPorts = $Global:UnifiedPorts | Where-Object { $_.Protocol -eq 'UDP' } | Select-Object -ExpandProperty Port -Unique
-    foreach ($port in $udpPorts) {
+
+    if (-not $Survey.Active) { return }
+    foreach ($plan in $Survey.Plans) {
         try {
-            $udpClient = New-Object System.Net.Sockets.UdpClient
-            $udpClient.Client.ReceiveTimeout = $TimeoutMs
-            # Send a generic probe (could be improved for each service)
-            $probe = @(0x00, 0x01, 0x02, 0x03)
-            $udpClient.Send($probe, $probe.Length, $IPAddress, $port) | Out-Null
-            $remoteEndPoint = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
-            $response = $udpClient.Receive([ref]$remoteEndPoint)
-            if ($response -and $response.Length -gt 0) {
-                $result.IsAlive = $true
-                $result.Status = [HostStatus]::Alive
-                $result.Details += "UDP response on port $port"
-                break
+            $seconds = [math]::Ceiling($plan.Targets.Count / 200 * $Survey.Rounds + $Survey.Rounds)
+            Write-Log "${Label}: $($plan.Targets.Count) addresses via $($plan.Name), $($Survey.Rounds) rounds (about $seconds s)" -Level ([LogLevel]::INFO)
+            $mac = [byte[]]@($plan.MAC.Split(':') | ForEach-Object { [Convert]::ToByte($_, 16) })
+            $ownIPs = [string[]]@($Survey.Plans | Where-Object { $_.Index -eq $plan.Index } | ForEach-Object { $_.IP })
+            $seen = [NetScanArp.Engine]::Sweep("\Device\NPF_$($plan.Guid)", $mac, $plan.IP, $ownIPs, $plan.Targets.ToArray(), $Survey.Rounds, 1000)
+            foreach ($ip in $seen.Keys) {
+                foreach ($m in $seen[$ip]) { Add-SurveyMAC -Survey $Survey -IP $ip -MAC $m }
             }
+            foreach ($ip in $plan.Targets) { $Survey.Checked[$ip] = $true }
+            Write-Log "${Label}: $($seen.Count) addresses answered" -Level ([LogLevel]::INFO)
         }
         catch {
-            # UDP probe failed or no response - continue
-        }
-        finally {
-            if ($udpClient) { $udpClient.Close() }
+            $ex = $_.Exception
+            while ($ex.InnerException) { $ex = $ex.InnerException }
+            $Survey.Reason = "$($plan.Name): $($ex.Message)"
+            Write-Log "$Label failed on $($Survey.Reason)" -Level ([LogLevel]::WARNING)
         }
     }
-    
-    return $result
 }
 
-function Test-ARPConnectivity {
+function Get-WindowsIPConflictEvent {
     <#
     .SYNOPSIS
-        Check ARP table for local network host discovery
+        IP conflicts that Windows itself logged for this PC (Tcpip events 4198/4199) inside the scanned range
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$IPAddress
-    )
-    
-    $result = @{
-        IPAddress    = $IPAddress
-        IsAlive      = $false
-        ResponseTime = 0
-        Error        = $null
-        Status       = [HostStatus]::NotResponding
-        Method       = "ARP"
-        Details      = @()
-    }
-    
-    try {
-        # Check Windows ARP table - use escaped regex with word boundary to prevent partial IP matches
-        $escapedIP = [regex]::Escape($IPAddress)
-        $arpOutput = arp -a | Where-Object { $_ -match "\b$escapedIP\b" }
-        
-        if ($arpOutput) {
-            $result.IsAlive = $true
-            $result.Status = [HostStatus]::Alive
-            $result.Details += "Found in ARP table: $arpOutput"
-            $result.ResponseTime = 0  # ARP lookup is instant
-        }
-        else {
-            $result.Details += "Not found in ARP table"
-        }
-    }
-    catch {
-        $result.Error = $_.Exception.Message
-    }
-    
-    return $result
-}
+        [string[]]$HostList,
 
-function Test-LocalNetwork {
-    <#
-    .SYNOPSIS
-        Determine if IP address is on local network
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$IPAddress
-    )
-    
-    try {
-        $localIPs = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch "127\.|169\.254\." }
-        
-        foreach ($localIP in $localIPs) {
-            $network = [System.Net.IPAddress]::Parse($localIP.IPAddress).GetAddressBytes()
-            $target = [System.Net.IPAddress]::Parse($IPAddress).GetAddressBytes()
-            $prefixLength = $localIP.PrefixLength
-            
-            # Reverse bytes to little-endian before ToUInt32 (GetAddressBytes returns big-endian)
-            [Array]::Reverse($network)
-            [Array]::Reverse($target)
-            $networkMask = [uint32]((0xFFFFFFFF) -shl (32 - $prefixLength))
-            $networkAddr = [System.BitConverter]::ToUInt32($network, 0) -band $networkMask
-            $targetAddr = [System.BitConverter]::ToUInt32($target, 0) -band $networkMask
-            
-            if ($networkAddr -eq $targetAddr) {
-                return $true
-            }
-        }
-        
-        return $false
-    }
-    catch {
-        return $false
-    }
-}
-
-function Get-ServiceInfo {
-    <#
-    .SYNOPSIS
-        Enhanced service detection with banner grabbing
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$IPAddress,
-        
-        [Parameter(Mandatory = $true)]
-        [int]$Port,
-        
         [Parameter()]
-        [int]$TimeoutMs = 2000
+        [int]$Days = 7
     )
-    
-    $serviceInfo = @{
-        Port     = $Port
-        Service  = if ($Global:ServicePorts.ContainsKey($Port)) { $Global:ServicePorts[$Port] } else { "Unknown" }
-        Version  = "Unknown"
-        Banner   = ""
-        IsSecure = $false
-        IsOpen   = $false
-    }
-    
-    $tcpClient = $null
+
     try {
-        $tcpClient = New-Object System.Net.Sockets.TcpClient
-        $connection = $tcpClient.BeginConnect($IPAddress, $Port, $null, $null)
-        $wait = $connection.AsyncWaitHandle.WaitOne($TimeoutMs, $false)
-        
-        if ($wait) {
-            $tcpClient.EndConnect($connection)
-            $serviceInfo.IsOpen = $true
-            
-            # Banner grabbing for specific services
-            if ($Port -in @(21, 22, 25, 80, 110, 143, 443)) {
-                try {
-                    $stream = $tcpClient.GetStream()
-                    $stream.ReadTimeout = 1000
-                    
-                    # Send appropriate probe based on service
-                    switch ($Port) {
-                        80 { 
-                            $probe = "GET / HTTP/1.0`r`n`r`n"
-                            $writer = New-Object System.IO.StreamWriter($stream)
-                            $writer.Write($probe)
-                            $writer.Flush()
-                            $writer.Dispose()
-                        }
-                        443 { 
-                            $serviceInfo.IsSecure = $true 
-                        }
-                        default { 
-                            # For other services, just read banner
-                        }
-                    }
-                    
-                    $buffer = New-Object byte[] 1024
-                    $bytesRead = $stream.Read($buffer, 0, 1024)
-                    
-                    if ($bytesRead -gt 0) {
-                        $banner = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $bytesRead)
-                        $serviceInfo.Banner = $banner.Substring(0, [math]::Min(200, $banner.Length)).Trim()
-                        
-                        # Extract version information
-                        if ($banner -match "(\d+\.\d+\.?\d*)") {
-                            $serviceInfo.Version = $matches[1]
-                        }
-                        
-                        # Update service name based on banner
-                        switch -Regex ($banner) {
-                            "nginx" { $serviceInfo.Service = "nginx" }
-                            "Apache" { $serviceInfo.Service = "Apache" }
-                            "Microsoft-IIS" { $serviceInfo.Service = "IIS" }
-                            "OpenSSH" { $serviceInfo.Service = "OpenSSH" }
-                            "vsftpd" { $serviceInfo.Service = "vsftpd" }
-                            "Postfix" { $serviceInfo.Service = "Postfix" }
-                            "Microsoft" { $serviceInfo.Service = "Microsoft" }
-                        }
-                    }
-                    
-                    $stream.Dispose()
-                }
-                catch {
-                    # Banner grabbing failed, but port is open
-                    Write-Log "Banner grab failed for $IPAddress`:$Port - $($_.Exception.Message)" -Level ([LogLevel]::DEBUG)
-                }
+        $inRange = [System.Collections.Generic.HashSet[string]]::new($HostList)
+        $filter = @{ LogName = 'System'; ProviderName = 'Tcpip'; Id = 4198, 4199; StartTime = (Get-Date).AddDays(-$Days) }
+        foreach ($e in @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue)) {
+            $values = @($e.Properties | ForEach-Object { "$($_.Value)" })
+            $ip = $values | Where-Object { $_ -match '^(\d{1,3}\.){3}\d{1,3}$' } | Select-Object -First 1
+            $mac = $values | Where-Object { $_ -match '^([0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}$' } | Select-Object -First 1
+            if ($ip -and $inRange.Contains($ip)) {
+                [PSCustomObject]@{ Time = $e.TimeCreated; IPAddress = $ip; MACAddress = ConvertTo-NormalizedMAC -MACAddress $mac }
             }
         }
     }
     catch {
-        # Connection failed - port is closed
-        Write-Log "Connection failed for $IPAddress`:$Port - $($_.Exception.Message)" -Level ([LogLevel]::DEBUG)
+        Write-Log "Could not read Windows conflict events: $($_.Exception.Message)" -Level ([LogLevel]::DEBUG)
     }
-    finally {
-        if ($tcpClient) {
-            $tcpClient.Close()
-            $tcpClient.Dispose()
-        }
-    }
-    
-    return $serviceInfo
 }
 
-function Invoke-PortScan {
+function Get-ConflictCoverage {
     <#
     .SYNOPSIS
-        Comprehensive port scanning with service detection
+        Say how many live hosts were really checked for IP conflicts
     #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$IPAddress,
-        
-        [Parameter(Mandatory = $true)]
-        [object[]]$PortList,
-        
-        [Parameter()]
-        [int]$TimeoutMs = 2000
-    )
-    
-    $scanResult = @{
-        IPAddress  = $IPAddress
-        OpenPorts  = @()
-        Services   = @()
-        TotalPorts = $PortList.Count
-        ScanTime   = 0
-        Errors     = @()
-    }
-    
-    try {
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    param([array]$Results)
 
-        # Split port objects by protocol
-        $tcpPorts = $PortList | Where-Object { $_.Protocol -eq 'TCP' }
-        $udpPorts = $PortList | Where-Object { $_.Protocol -eq 'UDP' }
-
-        # TCP scan
-        foreach ($portObj in $tcpPorts) {
-            $port = $portObj.Port
-            try {
-                $serviceInfo = Get-ServiceInfo -IPAddress $IPAddress -Port $port -TimeoutMs $TimeoutMs
-                if ($serviceInfo.IsOpen) {
-                    $scanResult.OpenPorts += $port
-                    $scanResult.Services += $serviceInfo
-                    $Global:ScriptConfig.TotalOpenPorts++
-                }
-            }
-            catch {
-                $scanResult.Errors += "Port scan failed for port $port (TCP): $($_.Exception.Message)"
-            }
-        }
-
-        # UDP scan (basic probe)
-        foreach ($portObj in $udpPorts) {
-            $port = $portObj.Port
-            $udpClient = $null
-            try {
-                $udpClient = New-Object System.Net.Sockets.UdpClient
-                $udpClient.Client.ReceiveTimeout = $TimeoutMs
-                $probe = @(0x00, 0x01, 0x02, 0x03)
-                $udpClient.Send($probe, $probe.Length, $IPAddress, $port) | Out-Null
-                $remoteEndPoint = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
-                $response = $udpClient.Receive([ref]$remoteEndPoint)
-                if ($response -and $response.Length -gt 0) {
-                    $scanResult.OpenPorts += $port
-                    $scanResult.Services += @{ Port = $port; Service = ($Global:ServicePorts[$port] | Out-String).Trim(); Protocol = 'UDP'; IsOpen = $true }
-                }
-            }
-            catch {
-                $scanResult.Errors += ("UDP scan failed for port ${port}: $($_.Exception.Message)")
-            }
-            finally {
-                if ($udpClient) { $udpClient.Close(); $udpClient.Dispose() }
-            }
-        }
-
-        $stopwatch.Stop()
-        $scanResult.ScanTime = $stopwatch.ElapsedMilliseconds
-
-        Write-Log "Port scan completed for $IPAddress - Found $($scanResult.OpenPorts.Count) open ports in $($scanResult.ScanTime)ms" -Level ([LogLevel]::DEBUG)
-    }
-    catch {
-        Invoke-ErrorHandler -Operation "Port Scan for $IPAddress" -ErrorRecord $_
-    }
-    
-    return $scanResult
-}
-
-function Invoke-ComprehensiveHostScan {
-    <#
-    .SYNOPSIS
-        Enhanced host scanning with early termination for non-responding hosts
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$IPAddress,
-        
-        [Parameter(Mandatory = $true)]
-        [object[]]$PortList,
-        
-        [Parameter()]
-        [int]$TimeoutMs = 2000,
-        
-        [Parameter()]
-        [DiscoveryMethod]$DiscoveryMethod = [DiscoveryMethod]::Both
-    )
-    
-    $hostResult = @{
-        IPAddress        = $IPAddress
-        IsAlive          = $false
-        ResponseTime     = 0
-        OpenPorts        = @()
-        Services         = @()
-        # ...existing code...
-        ScanTime         = 0
-        Errors           = @()
-        Status           = [HostStatus]::Unknown
-        DiscoveryMethod  = $DiscoveryMethod
-        DiscoveryDetails = @()
-    }
-    
-    try {
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        
-        # Enhanced connectivity test with multiple methods
-        $connectivityResult = Test-HostConnectivity -IPAddress $IPAddress -TimeoutMs $TimeoutMs -Method $DiscoveryMethod
-        
-        $hostResult.IsAlive = $connectivityResult.IsAlive
-        $hostResult.ResponseTime = $connectivityResult.ResponseTime
-        $hostResult.Status = $connectivityResult.Status
-        $hostResult.DiscoveryDetails = $connectivityResult.Details
-        
-        if ($connectivityResult.Error) {
-            $hostResult.Errors += $connectivityResult.Error
-        }
-        
-        # CRITICAL: Only proceed with port scanning if host is confirmed alive
-        if ($hostResult.IsAlive -and $hostResult.Status -eq [HostStatus]::Alive) {
-            $Global:ScriptConfig.LiveHosts++
-            
-            Write-Log "Host $IPAddress is alive (via $($connectivityResult.Method)), proceeding with port scan..." -Level ([LogLevel]::DEBUG)
-            
-            $portScanResult = Invoke-PortScan -IPAddress $IPAddress -PortList $PortList -TimeoutMs $TimeoutMs
-            $hostResult.OpenPorts = $portScanResult.OpenPorts
-            $hostResult.Services = $portScanResult.Services
-            $hostResult.Errors += $portScanResult.Errors
-            
-            # ...existing code...
-        }
-        else {
-            # Host is not alive - skip all further scanning
-            Write-Log "Host $IPAddress is not responsive (Status: $($hostResult.Status)) - skipping port scan" -Level ([LogLevel]::DEBUG)
-            
-            # Add reason for skipping
-            switch ($hostResult.Status) {
-                ([HostStatus]::NotResponding) { 
-                    $hostResult.Errors += "Host appears to be offline or unreachable"
-                }
-                ([HostStatus]::Filtered) { 
-                    $hostResult.Errors += "Host is filtered (firewall blocking discovery probes)"
-                }
-                ([HostStatus]::TimedOut) { 
-                    $hostResult.Errors += "Host discovery timed out"
-                }
-                ([HostStatus]::Unreachable) { 
-                    $hostResult.Errors += "Host or network is unreachable"
-                }
-                default { 
-                    $hostResult.Errors += "Host discovery failed for unknown reason"
-                }
-            }
-        }
-        
-        $stopwatch.Stop()
-        $hostResult.ScanTime = $stopwatch.ElapsedMilliseconds
-        $Global:ScriptConfig.ScannedHosts++
-        
-        $scanSummary = if ($hostResult.IsAlive) {
-            "Alive: YES, Ports: $($hostResult.OpenPorts.Count)"
-        }
-        else {
-            "Alive: NO (Status: $($hostResult.Status))"
-        }
-        
-        Write-Log "Host scan completed for $IPAddress - $scanSummary, Time: $($hostResult.ScanTime)ms" -Level ([LogLevel]::DEBUG)
-    }
-    catch {
-        Invoke-ErrorHandler -Operation "Host Scan for $IPAddress" -ErrorRecord $_
-        $hostResult.Errors += $_.Exception.Message
-        $hostResult.Status = [HostStatus]::Unknown
-    }
-    
-    return $hostResult
+    $live = @($Results | Where-Object { $_.IsAlive })
+    $unchecked = @($live | Where-Object { -not $_.ConflictChecked } | ForEach-Object { $_.IPAddress })
+    $text = "$($live.Count - $unchecked.Count) of $($live.Count) live hosts checked for IP conflicts"
+    if ($Global:ScriptConfig.ArpReason) { $text += " - active ARP check problem: $($Global:ScriptConfig.ArpReason)" }
+    return [PSCustomObject]@{ Live = $live.Count; Unchecked = $unchecked; Complete = ($unchecked.Count -eq 0 -and $live.Count -gt 0); Text = $text }
 }
 
 #endregion
 
-## ...existing code...
+#region 4. THREAD MANAGEMENT
 
-#region 5. THREAD MANAGEMENT
+function Get-SystemResourceSnapshot {
+    <#
+    .SYNOPSIS
+        Return CPU count, total/free physical memory (MB) and current CPU load (%)
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [switch]$IncludeCpuLoad
+    )
+
+    $snapshot = [ordered]@{
+        LogicalProcessors = [int]$env:NUMBER_OF_PROCESSORS
+        TotalMemoryMB     = 0
+        FreeMemoryMB      = 0
+        CpuLoadPercent    = $null
+        Source            = 'Environment'
+    }
+
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $snapshot.LogicalProcessors = [int]$cs.NumberOfLogicalProcessors
+        $snapshot.TotalMemoryMB = [math]::Round($os.TotalVisibleMemorySize / 1024)   # KB -> MB
+        $snapshot.FreeMemoryMB = [math]::Round($os.FreePhysicalMemory / 1024)        # KB -> MB
+        $snapshot.Source = 'CIM'
+    }
+    catch {
+        try {
+            $info = Get-ComputerInfo -Property TotalPhysicalMemory -ErrorAction Stop
+            $snapshot.TotalMemoryMB = [math]::Round($info.TotalPhysicalMemory / 1MB)
+            $snapshot.FreeMemoryMB = [math]::Round($snapshot.TotalMemoryMB * 0.5)     # estimate
+        }
+        catch { }
+    }
+
+    if ($IncludeCpuLoad) {
+        try {
+            $cpu = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop
+            $snapshot.CpuLoadPercent = [double]$cpu.PercentProcessorTime
+        }
+        catch { }
+    }
+
+    if ($snapshot.LogicalProcessors -le 0) { $snapshot.LogicalProcessors = 4 }
+    if ($snapshot.TotalMemoryMB -le 0) { $snapshot.TotalMemoryMB = 8192 }
+    if ($snapshot.FreeMemoryMB -le 0) { $snapshot.FreeMemoryMB = 4096 }
+
+    return [PSCustomObject]$snapshot
+}
+
+function Get-ThreadCeiling {
+    <#
+    .SYNOPSIS
+        Upper bound for concurrent host workers on this machine
+    .DESCRIPTION
+        Host scanning is network-I/O bound: workers spend almost all their time waiting on
+        socket timeouts, so the limits are memory and socket count, not CPU.
+        Measured cost is ~1.3 MB per idle runspace; 3 MB is used as a safety margin.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$LogicalProcessors,
+
+        [Parameter(Mandatory = $true)]
+        [double]$FreeMemoryMB,
+
+        [Parameter(Mandatory = $true)]
+        [int]$MemoryLimitMB
+    )
+
+    $memoryPerThreadMB = 3
+    $memoryBudgetMB = [math]::Min($FreeMemoryMB * 0.5, $MemoryLimitMB * 0.8)
+    $memoryCeiling = [math]::Floor($memoryBudgetMB / $memoryPerThreadMB)
+    $cpuCeiling = $LogicalProcessors * 128
+    return [int][math]::Max(16, [math]::Min(2000, [math]::Min($memoryCeiling, $cpuCeiling)))
+}
 
 function Get-OptimalThreadCount {
     <#
     .SYNOPSIS
-        Calculate optimal thread count based on system resources
+        Calculate the starting number of concurrent host workers based on system resources
     #>
     [CmdletBinding()]
     param(
         [Parameter()]
-        [int]$DefaultThreads = 500,  # Conservative baseline for all systems
-        
+        [int]$TotalTargets = 1000,
+
         [Parameter()]
-        [int]$TotalTargets = 1000
+        [switch]$Quiet
     )
-    
+
     try {
-        Write-Log "Analyzing system resources for thread optimization..." -Level ([LogLevel]::DEBUG)
-        
-        # Initialize fallback values
-        $logicalProcessors = 4  # Fallback value
-        $freeMemoryMB = 4096   # Fallback value
-        
-        # Try multiple methods to get system information
-        try {
-            # Method 1: Try CIM first
-            $cpu = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
-            $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-            
-            $logicalProcessors = $cpu.NumberOfLogicalProcessors
-            $freeMemoryMB = [math]::Round($os.FreePhysicalMemory / 1024)
-            
-            Write-Log "CIM method successful - CPU cores: $logicalProcessors, Free memory: ${freeMemoryMB}MB" -Level ([LogLevel]::DEBUG)
+        $sys = Get-SystemResourceSnapshot
+        $ceiling = Get-ThreadCeiling -LogicalProcessors $sys.LogicalProcessors -FreeMemoryMB $sys.FreeMemoryMB -MemoryLimitMB $MemoryLimitMB
+
+        # Start low enough not to saturate the CPU (the adaptive loop can grow up to the ceiling),
+        # never more workers than targets, and at least 16.
+        $cpuStart = $sys.LogicalProcessors * 16
+        $optimalThreads = [int][math]::Min([math]::Min($cpuStart, $ceiling), $TotalTargets)
+        $optimalThreads = [int][math]::Max([math]::Min(16, $TotalTargets), $optimalThreads)
+
+        if (-not $Quiet) {
+            Write-Log "Thread calculation:" -Level ([LogLevel]::DEBUG)
+            Write-Log "  - Resources ($($sys.Source)): $($sys.LogicalProcessors) logical CPUs, $($sys.FreeMemoryMB)/$($sys.TotalMemoryMB) MB free, memory limit $MemoryLimitMB MB" -Level ([LogLevel]::DEBUG)
+            Write-Log "  - CPU-based start: $cpuStart (16 per logical CPU)" -Level ([LogLevel]::DEBUG)
+            Write-Log "  - Adaptive ceiling: $ceiling" -Level ([LogLevel]::DEBUG)
+            Write-Log "  - Starting threads: $optimalThreads for $TotalTargets targets" -Level ([LogLevel]::DEBUG)
         }
-        catch {
-            Write-Log "CIM method failed, trying WMI..." -Level ([LogLevel]::DEBUG)
-            
-            try {
-                # Method 2: Try WMI as fallback
-                $cpu = Get-WmiObject -Class Win32_ComputerSystem -ErrorAction Stop
-                $os = Get-WmiObject -Class Win32_OperatingSystem -ErrorAction Stop
-                
-                $logicalProcessors = $cpu.NumberOfLogicalProcessors
-                $freeMemoryMB = [math]::Round($os.FreePhysicalMemory / 1024)
-                
-                Write-Log "WMI method successful - CPU cores: $logicalProcessors, Free memory: ${freeMemoryMB}MB" -Level ([LogLevel]::DEBUG)
-            }
-            catch {
-                Write-Log "WMI method failed, trying environment variables..." -Level ([LogLevel]::DEBUG)
-                
-                try {
-                    # Method 3: Try environment variables and .NET memory estimation
-                    $logicalProcessors = [int]$env:NUMBER_OF_PROCESSORS
-                    
-                    # Get total physical memory from system info if available
-                    try {
-                        $computerInfo = Get-ComputerInfo -Property TotalPhysicalMemory -ErrorAction Stop
-                        $totalMemoryMB = [math]::Round($computerInfo.TotalPhysicalMemory / 1MB)
-                        $freeMemoryMB = [math]::Round($totalMemoryMB * 0.6)  # Estimate 60% available
-                    }
-                    catch {
-                        # Fallback to GC memory estimation
-                        $currentMemoryMB = [math]::Round([System.GC]::GetTotalMemory($false) / 1MB)
-                        $freeMemoryMB = [math]::Max(2048, $currentMemoryMB * 2)  # Conservative estimate
-                    }
-                    
-                    Write-Log "Environment method successful - CPU cores: $logicalProcessors, Estimated free memory: ${freeMemoryMB}MB" -Level ([LogLevel]::DEBUG)
-                }
-                catch {
-                    Write-Log "All methods failed, using fallback values - CPU cores: $logicalProcessors, Free memory: ${freeMemoryMB}MB" -Level ([LogLevel]::WARNING)
-                }
-            }
-        }
-        
-        # Validate values
-        if ($logicalProcessors -le 0) { $logicalProcessors = 4 }
-        if ($freeMemoryMB -le 0) { $freeMemoryMB = 4096 }
-        
-        # Calculate optimal thread counts based on different factors - FULLY DYNAMIC APPROACH
-        
-        # 1. CPU-based calculation - Dynamic scaling based on actual core count
-        # Network I/O bound operations can handle more threads than CPU bound tasks
-        # Use logarithmic scaling to prevent excessive thread creation on very high-core systems
-        $coreMultiplier = if ($logicalProcessors -le 2) { 4 }      # 2-core: conservative
-        elseif ($logicalProcessors -le 4) { 6 }   # 4-core: moderate
-        elseif ($logicalProcessors -le 8) { 8 }   # 8-core: aggressive
-        elseif ($logicalProcessors -le 16) { 10 } # 16-core: very aggressive
-        elseif ($logicalProcessors -le 32) { 12 } # 32-core: maximum aggressive
-        else { 15 }                               # 32+ core: ultra aggressive
-        
-        $cpuBasedThreads = $logicalProcessors * $coreMultiplier
-        
-        # 2. Memory-based calculation - Dynamic based on available memory
-        # Estimate 2MB per thread for network scanning (conservative estimate including overhead)
-        $memoryPerThreadMB = 2
-        $memoryBasedThreads = [math]::Floor($freeMemoryMB * 0.7 / $memoryPerThreadMB)  # Use 70% of free memory
-        
-        # 3. Target-based calculation - Adaptive scaling based on scan size
-        # Ensure we don't create more threads than targets, but scale appropriately
-        $targetRatio = if ($TotalTargets -le 50) { 0.5 }      # Small scans: 50% thread-to-target ratio
-        elseif ($TotalTargets -le 200) { 0.6 }  # Medium scans: 60% ratio
-        elseif ($TotalTargets -le 1000) { 0.4 } # Large scans: 40% ratio (more efficient batching)
-        else { 0.3 }                            # Massive scans: 30% ratio (maximum efficiency)
-        
-        $targetBasedThreads = [math]::Min($TotalTargets, [math]::Floor($TotalTargets * $targetRatio))
-        
-        # 4. Dynamic system capacity limit - Based on actual system resources
-        # Calculate maximum threads based on system tier (determined by CPU+Memory combination)
-        $systemTier = Get-SystemPerformanceTier -LogicalProcessors $logicalProcessors -FreeMemoryMB $freeMemoryMB
-        
-        switch ($systemTier) {
-            "Ultra" { $maxThreadLimit = [math]::Min(2000, $logicalProcessors * 20) }  # No hardcoded limits
-            "High" { $maxThreadLimit = [math]::Min(1500, $logicalProcessors * 15) }  # Scale with actual cores
-            "Medium" { $maxThreadLimit = [math]::Min(1000, $logicalProcessors * 12) }  # Proportional scaling
-            "Low" { $maxThreadLimit = [math]::Min(500, $logicalProcessors * 8) }    # Conservative scaling
-            "Minimal" { $maxThreadLimit = [math]::Min(200, $logicalProcessors * 4) }    # Very conservative
-            default { $maxThreadLimit = [math]::Min(300, $logicalProcessors * 6) }    # Safe fallback
-        }
-        
-        # INTELLIGENT ADAPTIVE CALCULATION - No hardcoded system assumptions
-        # Use weighted approach based on system capability tier
-        
-        # Calculate base threads using the most restrictive of the three factors
-        $baseThreads = [math]::Min([math]::Min($cpuBasedThreads, $memoryBasedThreads), $targetBasedThreads)
-        
-        # Apply system tier optimization
-        $tierMultiplier = switch ($systemTier) {
-            "Ultra" { 1.5 }  # Boost maximum performance systems
-            "High" { 1.3 }  # Moderate boost
-            "Medium" { 1.1 }  # Slight boost
-            "Low" { 0.9 }  # Slight reduction for stability
-            "Minimal" { 0.7 }  # Conservative reduction
-            default { 1.0 }  # No change
-        }
-        
-        $optimalThreads = [math]::Floor($baseThreads * $tierMultiplier)
-        
-        # Apply system capacity limit
-        $optimalThreads = [math]::Min($optimalThreads, $maxThreadLimit)
-        
-        # Apply intelligent minimum based on scan size and system capability
-        $intelligentMinimum = [math]::Min(
-            [math]::Max(25, [math]::Min($logicalProcessors * 2, $TotalTargets)), 
-            200
-        )
-        $optimalThreads = [math]::Max($optimalThreads, $intelligentMinimum)
-        
-        Write-Log "Dynamic thread calculation:" -Level ([LogLevel]::INFO)
-        Write-Log "  - System Tier: $systemTier (CPU: $logicalProcessors cores, Memory: ${freeMemoryMB}MB)" -Level ([LogLevel]::INFO)
-        Write-Log "  - CPU-based threads: $cpuBasedThreads (multiplier: $coreMultiplier)" -Level ([LogLevel]::INFO)
-        Write-Log "  - Memory-based threads: $memoryBasedThreads" -Level ([LogLevel]::INFO)
-        Write-Log "  - Target-based threads: $targetBasedThreads (ratio: $targetRatio for $TotalTargets targets)" -Level ([LogLevel]::INFO)
-        Write-Log "  - System capacity limit: $maxThreadLimit" -Level ([LogLevel]::INFO)
-        Write-Log "  - Tier multiplier: $tierMultiplier" -Level ([LogLevel]::INFO)
-        Write-Log "  - Final optimized threads: $optimalThreads" -Level ([LogLevel]::INFO)
-        
-        # Performance prediction
-        $estimatedTimePerHost = if ($optimalThreads -gt 100) { 2 } elseif ($optimalThreads -gt 50) { 3 } else { 5 }
-        $estimatedTotalMinutes = [math]::Round(($TotalTargets * $estimatedTimePerHost) / ($optimalThreads * 60), 1)
-        Write-Log "  - Estimated scan time: $estimatedTotalMinutes minutes" -Level ([LogLevel]::INFO)
-        
+
         return $optimalThreads
     }
     catch {
-        $errorMsg = "Thread optimization failed completely: $($_.Exception.Message)"
-        Write-Log $errorMsg -Level ([LogLevel]::WARNING)
-        Write-Log "Using default thread count: $DefaultThreads" -Level ([LogLevel]::WARNING)
-        return $DefaultThreads
+        Write-Log "Thread optimization failed: $($_.Exception.Message). Using 128 threads." -Level ([LogLevel]::WARNING)
+        return [int][math]::Min(128, [math]::Max(1, $TotalTargets))
     }
 }
 
-function Get-AdaptiveThreadCount {
+function Update-AdaptiveThreadCount {
     <#
     .SYNOPSIS
-        Dynamically adjust thread count based on runtime performance with 30% safety margins
+        Re-evaluate system load and return an adjusted worker count.
+    .DESCRIPTION
+        Called synchronously from the scan loop (event-timer actions cannot see script-scope
+        state, which is why the previous timer-based monitor never ran).
+        - Decrease 15% when CPU > 90%, free RAM < 10%, or scanner memory > 90% of the limit
+        - Increase 10% when CPU < 70%, free RAM > 20% and scanner memory < 70% of the limit
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
         [int]$CurrentThreads,
-        
+
         [Parameter(Mandatory = $true)]
-        [int]$CompletedHosts,
-        
+        [int]$MinThreads,
+
         [Parameter(Mandatory = $true)]
-        [int]$TotalHosts,
-        
-        [Parameter(Mandatory = $true)]
-        [timespan]$ElapsedTime,
-        
-        [Parameter()]
-        [int]$MaxAllowedThreads = 0,  # 0 = Auto-calculate based on system
-        
-        [Parameter()]
-        [double]$TargetCPUUtilization = 70,  # Keep 30% CPU free
-        
-        [Parameter()]
-        [double]$TargetMemoryUtilization = 70  # Keep 30% memory free
+        [int]$MaxThreads
     )
-    
+
     try {
-        # Get current system performance metrics
-        $currentCPUUtilization = 0
-        $totalMemoryMB = 0
-        $currentFreeMemoryMB = 0
-        
-        try {
-            # Quick CPU utilization check
-            $cpuCounter = Get-Counter "\Processor(_Total)\% Processor Time" -MaxSamples 1 -ErrorAction Stop
-            $currentCPUUtilization = $cpuCounter.CounterSamples.CookedValue
-            
-            # Get system memory information
-            $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-            $totalMemoryMB = [math]::Round($os.TotalPhysicalMemory / 1MB)
-            $currentFreeMemoryMB = [math]::Round($os.FreePhysicalMemory / 1024)
-            $systemMemoryUtilization = [math]::Round((($totalMemoryMB - $currentFreeMemoryMB) / $totalMemoryMB) * 100, 1)
+        $sys = Get-SystemResourceSnapshot -IncludeCpuLoad
+        $freePct = [math]::Round(($sys.FreeMemoryMB / $sys.TotalMemoryMB) * 100, 1)
+        $cpu = if ($null -ne $sys.CpuLoadPercent) { $sys.CpuLoadPercent } else { 50 }
+        $proc = Get-Process -Id $PID
+        $procMB = [math]::Round($proc.WorkingSet64 / 1MB)
+        $procPct = [math]::Round(($procMB / $MemoryLimitMB) * 100, 1)
+
+        $newThreads = $CurrentThreads
+        $reason = $null
+        if ($cpu -gt 90 -or $freePct -lt 10 -or $procPct -gt 90) {
+            $newThreads = [int][math]::Max($MinThreads, [math]::Floor($CurrentThreads * 0.85))
+            $reason = "high load"
         }
-        catch {
-            Write-Log "Unable to get performance metrics, maintaining current threads" -Level ([LogLevel]::DEBUG)
-            return $CurrentThreads
+        elseif ($cpu -lt 70 -and $freePct -gt 20 -and $procPct -lt 70) {
+            $newThreads = [int][math]::Min($MaxThreads, [math]::Ceiling($CurrentThreads * 1.1))
+            $reason = "headroom available"
         }
-        
-        # Dynamically determine maximum allowed threads based on current system state
-        $systemTier = Get-SystemPerformanceTier -LogicalProcessors ([int]$env:NUMBER_OF_PROCESSORS) -FreeMemoryMB $currentFreeMemoryMB
-        $dynamicMaxThreads = switch ($systemTier) {
-            "Ultra" { [math]::Min(5000, ([int]$env:NUMBER_OF_PROCESSORS) * 25) }
-            "High" { [math]::Min(3000, ([int]$env:NUMBER_OF_PROCESSORS) * 20) }
-            "Medium" { [math]::Min(2000, ([int]$env:NUMBER_OF_PROCESSORS) * 15) }
-            "Low" { [math]::Min(1000, ([int]$env:NUMBER_OF_PROCESSORS) * 10) }
-            "Minimal" { [math]::Min(500, ([int]$env:NUMBER_OF_PROCESSORS) * 5) }
-            default { 1000 }
-        }
-        
-        # Use the more restrictive of user-specified max or dynamic calculation
-        $effectiveMaxThreads = if ($MaxAllowedThreads -gt 0) { 
-            [math]::Min($MaxAllowedThreads, $dynamicMaxThreads) 
-        }
-        else { 
-            $dynamicMaxThreads 
-        }
-        
-        Write-Log "Adaptive metrics: CPU: $([math]::Round($currentCPUUtilization, 1))% (target: ≤$TargetCPUUtilization%), System Memory: $systemMemoryUtilization% (target: ≤$TargetMemoryUtilization%), Free: ${currentFreeMemoryMB}MB, Threads: $CurrentThreads" -Level ([LogLevel]::DEBUG)
-        
-        $newThreadCount = $CurrentThreads
-        
-        # Calculate safety margins
-        $cpuMargin = $TargetCPUUtilization - $currentCPUUtilization  # Positive = under target, negative = over target
-        $memoryMargin = $TargetMemoryUtilization - $systemMemoryUtilization  # Positive = under target, negative = over target
-        
-        # PRIORITY 1: If we're exceeding safety margins, reduce threads immediately
-        if ($currentCPUUtilization -gt $TargetCPUUtilization -or $systemMemoryUtilization -gt $TargetMemoryUtilization) {
-            $cpuOverage = [math]::Max(0, $currentCPUUtilization - $TargetCPUUtilization)
-            $memoryOverage = [math]::Max(0, $systemMemoryUtilization - $TargetMemoryUtilization)
-            
-            # Calculate reduction based on how much we're over the target
-            if ($cpuOverage -gt 20 -or $memoryOverage -gt 20) {
-                # Severely over target - aggressive reduction
-                $reduction = [math]::Max(100, [math]::Round($CurrentThreads * 0.4))  # 40% reduction or at least 100 threads
-                $newThreadCount = [math]::Max($CurrentThreads - $reduction, 50)  # Never go below 50
-                Write-Log "CRITICAL: Severely over safety margins (CPU: +$([math]::Round($cpuOverage, 1))%, Memory: +$([math]::Round($memoryOverage, 1))%), aggressively reducing threads by $reduction to $newThreadCount" -Level ([LogLevel]::ERROR)
-            }
-            elseif ($cpuOverage -gt 10 -or $memoryOverage -gt 10) {
-                # Moderately over target - significant reduction
-                $reduction = [math]::Max(50, [math]::Round($CurrentThreads * 0.25))  # 25% reduction or at least 50 threads
-                $newThreadCount = [math]::Max($CurrentThreads - $reduction, 75)  # Never go below 75
-                Write-Log "WARNING: Over safety margins (CPU: +$([math]::Round($cpuOverage, 1))%, Memory: +$([math]::Round($memoryOverage, 1))%), reducing threads by $reduction to $newThreadCount" -Level ([LogLevel]::WARNING)
-            }
-            else {
-                # Slightly over target - moderate reduction
-                $reduction = [math]::Max(25, [math]::Round($CurrentThreads * 0.15))  # 15% reduction or at least 25 threads
-                $newThreadCount = [math]::Max($CurrentThreads - $reduction, 100)  # Maintain reasonable minimum threads
-                Write-Log "Over safety margins (CPU: +$([math]::Round($cpuOverage, 1))%, Memory: +$([math]::Round($memoryOverage, 1))%), moderately reducing threads by $reduction to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-        }
-        # PRIORITY 2: If we're well under safety margins, increase threads aggressively
-        elseif ($cpuMargin -gt 10 -and $memoryMargin -gt 10 -and $currentFreeMemoryMB -gt 4096) {
-            # Both CPU and memory are well under target with plenty of free memory
-            if ($cpuMargin -gt 40 -and $memoryMargin -gt 40) {
-                # Severely underutilized - massive increase
-                $increment = [math]::Max(200, [math]::Round($CurrentThreads * 1.5))  # 150% increase or at least 200 threads
-                $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-                Write-Log "System severely underutilized (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), massively increasing threads by $increment to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-            elseif ($cpuMargin -gt 25 -and $memoryMargin -gt 25) {
-                # Very underutilized - large increase
-                $increment = [math]::Max(150, [math]::Round($CurrentThreads * 1.0))  # 100% increase or at least 150 threads
-                $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-                Write-Log "System very underutilized (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), significantly increasing threads by $increment to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-            elseif ($cpuMargin -gt 15 -and $memoryMargin -gt 15) {
-                # Moderately underutilized - good increase
-                $increment = [math]::Max(100, [math]::Round($CurrentThreads * 0.75))  # 75% increase or at least 100 threads
-                $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-                Write-Log "System underutilized (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), increasing threads by $increment to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-            else {
-                # Mildly underutilized - moderate increase
-                $increment = [math]::Max(50, [math]::Round($CurrentThreads * 0.5))  # 50% increase or at least 50 threads
-                $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-                Write-Log "System has capacity (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), moderately increasing threads by $increment to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-        }
-        
-        # PRIORITY 3: Fine-tune if we're close to targets but still have some room
-        elseif ($cpuMargin -gt 5 -and $memoryMargin -gt 5 -and $currentFreeMemoryMB -gt 2048) {
-            # Small increase if we have some headroom
-            $increment = [math]::Max(25, [math]::Round($CurrentThreads * 0.25))  # 25% increase or at least 25 threads
-            $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-            Write-Log "Fine-tuning: Small headroom available (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), small thread increase by $increment to $newThreadCount" -Level ([LogLevel]::DEBUG)
+
+        $metrics = "CPU ${cpu}%, free RAM ${freePct}%, scanner ${procMB}MB (${procPct}% of limit)"
+        if ($newThreads -ne $CurrentThreads) {
+            Write-Log "Adaptive threads: $CurrentThreads -> $newThreads ($reason; $metrics)" -Level ([LogLevel]::INFO)
         }
         else {
-            Write-Log "Resource usage optimal: CPU: $([math]::Round($currentCPUUtilization, 1))%, Memory: $systemMemoryUtilization%, maintaining $CurrentThreads threads" -Level ([LogLevel]::DEBUG)
+            Write-Log "Adaptive threads: holding at $CurrentThreads ($metrics)" -Level ([LogLevel]::DEBUG)
         }
-        
-        return $newThreadCount
+        return $newThreads
     }
     catch {
-        Write-Log "Failed to calculate adaptive thread count: $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
+        Write-Log "Adaptive thread check failed: $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
         return $CurrentThreads
-    }
-}
-
-function Get-RealTimeThreadAdjustment {
-    <#
-    .SYNOPSIS
-        Real-time thread adjustment optimized for 30-second intervals
-        Maintains 30% CPU and 30% memory safety margins
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [int]$CurrentThreads,
-        
-        [Parameter()]
-        [int]$MaxAllowedThreads = 0,  # 0 = Auto-calculate based on system
-        
-        [Parameter()]
-        [double]$TargetCPUUtilization = 70,  # Keep 30% CPU free
-        
-        [Parameter()]
-        [double]$TargetMemoryUtilization = 70  # Keep 30% memory free
-    )
-    
-    try {
-        # Get current system performance metrics
-        $currentCPUUtilization = 0
-        $totalMemoryMB = 0
-        $currentFreeMemoryMB = 0
-        
-        try {
-            # Quick CPU utilization check
-            $cpuCounter = Get-Counter "\Processor(_Total)\% Processor Time" -MaxSamples 1 -ErrorAction Stop
-            $currentCPUUtilization = $cpuCounter.CounterSamples.CookedValue
-            
-            # Get system memory information
-            $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-            $totalMemoryMB = [math]::Round($os.TotalPhysicalMemory / 1MB)
-            $currentFreeMemoryMB = [math]::Round($os.FreePhysicalMemory / 1024)
-            $systemMemoryUtilization = [math]::Round((($totalMemoryMB - $currentFreeMemoryMB) / $totalMemoryMB) * 100, 1)
-        }
-        catch {
-            Write-Log "Real-time monitoring: Unable to get performance metrics, maintaining current threads" -Level ([LogLevel]::DEBUG)
-            return $CurrentThreads
-        }
-        
-        # Dynamically determine maximum allowed threads based on current system state
-        $systemTier = Get-SystemPerformanceTier -LogicalProcessors ([int]$env:NUMBER_OF_PROCESSORS) -FreeMemoryMB $currentFreeMemoryMB
-        $dynamicMaxThreads = switch ($systemTier) {
-            "Ultra" { [math]::Min(5000, ([int]$env:NUMBER_OF_PROCESSORS) * 25) }
-            "High" { [math]::Min(3000, ([int]$env:NUMBER_OF_PROCESSORS) * 20) }
-            "Medium" { [math]::Min(2000, ([int]$env:NUMBER_OF_PROCESSORS) * 15) }
-            "Low" { [math]::Min(1000, ([int]$env:NUMBER_OF_PROCESSORS) * 10) }
-            "Minimal" { [math]::Min(500, ([int]$env:NUMBER_OF_PROCESSORS) * 5) }
-            default { 1000 }
-        }
-        
-        # Use the more restrictive of user-specified max or dynamic calculation
-        $effectiveMaxThreads = if ($MaxAllowedThreads -gt 0) { 
-            [math]::Min($MaxAllowedThreads, $dynamicMaxThreads) 
-        }
-        else { 
-            $dynamicMaxThreads 
-        }
-        
-        Write-Log "Real-time metrics: CPU: $([math]::Round($currentCPUUtilization, 1))% (target: ≤$TargetCPUUtilization%), System Memory: $systemMemoryUtilization% (target: ≤$TargetMemoryUtilization%), Free: ${currentFreeMemoryMB}MB, Threads: $CurrentThreads, Max: $effectiveMaxThreads" -Level ([LogLevel]::DEBUG)
-        
-        $newThreadCount = $CurrentThreads
-        
-        # Calculate safety margins
-        $cpuMargin = $TargetCPUUtilization - $currentCPUUtilization  # Positive = under target, negative = over target
-        $memoryMargin = $TargetMemoryUtilization - $systemMemoryUtilization  # Positive = under target, negative = over target
-        
-        # PRIORITY 1: If we're exceeding safety margins, reduce threads immediately
-        if ($currentCPUUtilization -gt $TargetCPUUtilization -or $systemMemoryUtilization -gt $TargetMemoryUtilization) {
-            $cpuOverage = [math]::Max(0, $currentCPUUtilization - $TargetCPUUtilization)
-            $memoryOverage = [math]::Max(0, $systemMemoryUtilization - $TargetMemoryUtilization)
-            
-            # Calculate reduction based on how much we're over the target
-            if ($cpuOverage -gt 15 -or $memoryOverage -gt 15) {
-                # Critical overutilization - immediate aggressive reduction
-                $reduction = [math]::Max(200, [math]::Round($CurrentThreads * 0.6))  # 60% reduction or at least 200
-                $newThreadCount = [math]::Max($CurrentThreads - $reduction, 50)
-                Write-Log "CRITICAL: Severely over safety margins (CPU: +$([math]::Round($cpuOverage, 1))%, Memory: +$([math]::Round($memoryOverage, 1))%), aggressively reducing threads by $reduction to $newThreadCount" -Level ([LogLevel]::ERROR)
-            }
-            elseif ($cpuOverage -gt 10 -or $memoryOverage -gt 10) {
-                # Moderately over target - significant reduction
-                $reduction = [math]::Max(100, [math]::Round($CurrentThreads * 0.4))  # 40% reduction or at least 100
-                $newThreadCount = [math]::Max($CurrentThreads - $reduction, 75)
-                Write-Log "WARNING: Over safety margins (CPU: +$([math]::Round($cpuOverage, 1))%, Memory: +$([math]::Round($memoryOverage, 1))%), reducing threads by $reduction to $newThreadCount" -Level ([LogLevel]::WARNING)
-            }
-            else {
-                # Slightly over target - moderate reduction
-                $reduction = [math]::Max(75, [math]::Round($CurrentThreads * 0.25))  # 25% reduction or at least 75
-                $newThreadCount = [math]::Max($CurrentThreads - $reduction, 100)  # Maintain reasonable minimum threads
-                Write-Log "Over safety margins (CPU: +$([math]::Round($cpuOverage, 1))%, Memory: +$([math]::Round($memoryOverage, 1))%), moderately reducing threads by $reduction to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-        }
-        # PRIORITY 2: If we're well under safety margins, increase threads aggressively
-        elseif ($cpuMargin -gt 10 -and $memoryMargin -gt 10 -and $currentFreeMemoryMB -gt 4096) {
-            # Both CPU and memory are well under target with plenty of free memory
-            if ($cpuMargin -gt 40 -and $memoryMargin -gt 40 -and $currentFreeMemoryMB -gt 12288) {
-                # Severely underutilized - massive increase
-                $increment = [math]::Max(300, [math]::Round($CurrentThreads * 1.0))  # 100% increase or at least 300
-                $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-                Write-Log "System severely underutilized (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), massively increasing threads by $increment to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-            elseif ($cpuMargin -gt 25 -and $memoryMargin -gt 25 -and $currentFreeMemoryMB -gt 8192) {
-                # Very underutilized - large increase
-                $increment = [math]::Max(200, [math]::Round($CurrentThreads * 0.8))  # 80% increase or at least 200
-                $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-                Write-Log "System very underutilized (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), significantly increasing threads by $increment to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-            elseif ($cpuMargin -gt 15 -and $memoryMargin -gt 15) {
-                # Moderately underutilized - good increase
-                $increment = [math]::Max(100, [math]::Round($CurrentThreads * 0.75))  # 75% increase or at least 100 threads
-                $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-                Write-Log "System underutilized (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), increasing threads by $increment to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-            else {
-                # Mildly underutilized - moderate increase
-                $increment = [math]::Max(50, [math]::Round($CurrentThreads * 0.5))  # 50% increase or at least 50 threads
-                $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-                Write-Log "System has capacity (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), moderately increasing threads by $increment to $newThreadCount" -Level ([LogLevel]::INFO)
-            }
-        }
-        
-        # PRIORITY 3: Fine-tune if we're close to targets but still have some room
-        elseif ($cpuMargin -gt 5 -and $memoryMargin -gt 5 -and $currentFreeMemoryMB -gt 2048) {
-            # Small increase if we have some headroom
-            $increment = [math]::Max(25, [math]::Round($CurrentThreads * 0.25))  # 25% increase or at least 25 threads
-            $newThreadCount = [math]::Min($CurrentThreads + $increment, $effectiveMaxThreads)
-            Write-Log "Fine-tuning: Small headroom available (CPU: -$([math]::Round($cpuMargin, 1))%, Memory: -$([math]::Round($memoryMargin, 1))%), small thread increase by $increment to $newThreadCount" -Level ([LogLevel]::DEBUG)
-        }
-        else {
-            Write-Log "Resource usage optimal: CPU: $([math]::Round($currentCPUUtilization, 1))%, Memory: $systemMemoryUtilization%, maintaining $CurrentThreads threads" -Level ([LogLevel]::DEBUG)
-        }
-        
-        return $newThreadCount
-    }
-    catch {
-        Write-Log "Real-time thread adjustment failed: $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
-        return $CurrentThreads
-    }
-}
-
-function Start-ResourceMonitor {
-    <#
-    .SYNOPSIS
-        Start continuous resource monitoring with 20-second intervals after initial 30-second wait
-        Adjusts threads by 10% when any free resource is less than 30%
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter()]
-        [int]$IntervalSeconds = 20,
-        
-        [Parameter()]
-        [int]$InitialWaitSeconds = 30,
-        
-        [Parameter()]
-        [double]$FreeResourceThreshold = 30.0,  # 30% free resource threshold
-        
-        [Parameter()]
-        [scriptblock]$OnThreadAdjustment = $null
-    )
-    
-    Write-Log "Starting resource monitor: ${InitialWaitSeconds}s initial wait, then ${IntervalSeconds}s intervals, ${FreeResourceThreshold}% free resource threshold" -Level ([LogLevel]::INFO)
-    
-    # Store initial thread count
-    if (-not $script:currentScanThreads) {
-        $script:currentScanThreads = 1000  # Start with 1000 threads
-    }
-    
-    # Initial wait flag
-    $script:initialWaitCompleted = $false
-    
-    # Main monitoring action with 10% adjustment logic - DEFINED FIRST
-    $monitoringAction = {
-        try {
-            if (-not $script:resourceMonitoringActive -or -not $script:initialWaitCompleted) { return }
-            
-            # Get current resource metrics
-            $cpuUtilization = 0
-            $memoryUtilization = 0
-            $freeCPU = 0
-            $freeMemory = 0
-            
-            try {
-                # CPU utilization (average over 2 samples for accuracy)
-                $cpuCounter = Get-Counter "\Processor(_Total)\% Processor Time" -MaxSamples 2 -ErrorAction Stop
-                $cpuUtilization = [math]::Round(($cpuCounter.CounterSamples | Measure-Object CookedValue -Average).Average, 1)
-                $freeCPU = [math]::Round(100 - $cpuUtilization, 1)
-                
-                # Memory utilization
-                $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-                $totalMemoryMB = [math]::Round($os.TotalPhysicalMemory / 1MB)
-                $freeMemoryMB = [math]::Round($os.FreePhysicalMemory / 1024)
-                $memoryUtilization = [math]::Round((($totalMemoryMB - $freeMemoryMB) / $totalMemoryMB) * 100, 1)
-                $freeMemory = [math]::Round(100 - $memoryUtilization, 1)
-            }
-            catch {
-                Write-Log "Resource monitor: Failed to get metrics - $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
-                return
-            }
-            
-            # Get current thread count
-            $oldThreads = $script:currentScanThreads
-            $newThreads = $oldThreads
-            $adjustmentReason = ""
-            
-            # Check if ANY free resource is less than 30%
-            $needDecrease = ($freeCPU -lt $FreeResourceThreshold) -or ($freeMemory -lt $FreeResourceThreshold)
-            $canIncrease = ($freeCPU -gt $FreeResourceThreshold) -and ($freeMemory -gt $FreeResourceThreshold)
-            
-            if ($needDecrease) {
-                # Decrease threads by 10%
-                $reduction = [math]::Max(1, [math]::Round($oldThreads * 0.1))
-                $newThreads = [math]::Max($oldThreads - $reduction, 10)  # Minimum 10 threads
-                $adjustmentReason = "Free resources below threshold (CPU: ${freeCPU}%, Memory: ${freeMemory}%) - reducing by 10%"
-            }
-            elseif ($canIncrease) {
-                # Increase threads by 10%
-                $increment = [math]::Max(1, [math]::Round($oldThreads * 0.1))
-                $maxThreads = [math]::Min(5000, [int]$env:NUMBER_OF_PROCESSORS * 50)  # Reasonable maximum
-                $newThreads = [math]::Min($oldThreads + $increment, $maxThreads)
-                $adjustmentReason = "Free resources above threshold (CPU: ${freeCPU}%, Memory: ${freeMemory}%) - increasing by 10%"
-            }
-            
-            # Apply adjustment if needed
-            if ($newThreads -ne $oldThreads) {
-                $script:currentScanThreads = $newThreads
-                $direction = if ($newThreads -gt $oldThreads) { "INCREASED" } else { "DECREASED" }
-                $change = [math]::Abs($newThreads - $oldThreads)
-                
-                $message = "Resource monitor: Thread count $direction by $change (from $oldThreads -> $newThreads) - $adjustmentReason"
-                Write-Log $message -Level ([LogLevel]::INFO)
-                
-                # Call adjustment callback if provided
-                if ($OnThreadAdjustment) {
-                    try {
-                        & $OnThreadAdjustment $newThreads $oldThreads $adjustmentReason
-                    }
-                    catch {
-                        Write-Log "Thread adjustment callback error: $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
-                    }
-                }
-            }
-            else {
-                # Log current status every few checks (to avoid spam)
-                if ((Get-Random -Minimum 1 -Maximum 10) -eq 1) {
-                    Write-Log "Resource monitor: Stable at $oldThreads threads (CPU: ${freeCPU}% free, Memory: ${freeMemory}% free)" -Level ([LogLevel]::DEBUG)
-                }
-            }
-        }
-        catch {
-            Write-Log "Resource monitoring error: $($_.Exception.Message)" -Level ([LogLevel]::ERROR)
-        }
-    }
-    
-    # Create initial wait timer
-    $script:initialWaitTimer = New-Object System.Timers.Timer
-    $script:initialWaitTimer.Interval = $InitialWaitSeconds * 1000
-    $script:initialWaitTimer.AutoReset = $false
-    
-    # Initial wait completion action
-    $initialWaitAction = {
-        Write-Log "Resource monitor: Initial ${InitialWaitSeconds}s wait completed, starting periodic monitoring" -Level ([LogLevel]::INFO)
-        $script:initialWaitCompleted = $true
-        
-        # Start the main monitoring timer
-        $script:resourceTimer = New-Object System.Timers.Timer
-        $script:resourceTimer.Interval = $IntervalSeconds * 1000
-        $script:resourceTimer.AutoReset = $true
-        
-        # Register the main monitoring action
-        Register-ObjectEvent -InputObject $script:resourceTimer -EventName Elapsed -Action $monitoringAction | Out-Null
-        $script:resourceTimer.Start()
-    }
-    
-    # Register and start the initial wait timer
-    Register-ObjectEvent -InputObject $script:initialWaitTimer -EventName Elapsed -Action $initialWaitAction | Out-Null
-    $script:initialWaitTimer.Start()
-    
-    Write-Log "Resource monitor started successfully - monitoring every ${IntervalSeconds} seconds after ${InitialWaitSeconds}s initial wait" -Level ([LogLevel]::INFO)
-}
-
-function Stop-ResourceMonitor {
-    <#
-    .SYNOPSIS
-        Stop the resource monitoring system
-    #>
-    [CmdletBinding()]
-    param()
-    
-    try {
-        $script:resourceMonitoringActive = $false
-        $script:initialWaitCompleted = $false
-        
-        # Stop and cleanup main resource timer
-        if ($script:resourceTimer) {
-            $script:resourceTimer.Stop()
-            $script:resourceTimer.Dispose()
-            $script:resourceTimer = $null
-        }
-        
-        # Stop and cleanup initial wait timer
-        if ($script:initialWaitTimer) {
-            $script:initialWaitTimer.Stop()
-            $script:initialWaitTimer.Dispose()
-            $script:initialWaitTimer = $null
-        }
-        
-        # Cleanup any registered events
-        Get-EventSubscriber | Where-Object { $_.SourceObject -is [System.Timers.Timer] } | Unregister-Event -ErrorAction SilentlyContinue
-        
-        Write-Log "Resource monitor stopped" -Level ([LogLevel]::INFO)
-    }
-    catch {
-        Write-Log "Error stopping resource monitor: $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
     }
 }
 
@@ -2332,7 +1667,7 @@ function Start-AdaptiveNetworkScan {
     <#
     .SYNOPSIS
         Adaptive network scanning with real-time resource monitoring and thread adjustment
-        Features 20-second interval monitoring with 30% resource threshold management
+        Re-checks system load every 20 seconds (see Update-AdaptiveThreadCount)
     #>
     [CmdletBinding()]
     param(
@@ -2340,7 +1675,7 @@ function Start-AdaptiveNetworkScan {
         [string[]]$HostList,
         
         [Parameter(Mandatory = $true)]
-        [object[]]$PortList,
+        [int[]]$PortList,
         
         [Parameter(Mandatory = $true)]
         [int]$InitialThreadCount,
@@ -2358,549 +1693,678 @@ function Start-AdaptiveNetworkScan {
         [bool]$EnableServiceDetection = $true,
 
         [Parameter()]
-        [int]$MaxProbes = 12
-        
+        [int]$MaxRetries = 3,
+
+        [Parameter()]
+        [int]$PortConcurrency = 16,
+
+        [Parameter()]
+        [int]$MaxThreadCeiling = 0,   # 0 = derive from system resources
+
+        [Parameter(Mandatory = $true)]
+        $ArpSurvey
     )
-    
-    $allResults = @()
-    $currentThreads = 1000  # Start with 1000 threads regardless of input
+
+    $allResults = [System.Collections.Generic.List[object]]::new()
+    $currentThreads = [math]::Max(1, $InitialThreadCount)   # Use the caller-supplied optimized thread count
     $scanStartTime = Get-Date
-    $initialWaitCompleted = $false
-    
+    $retryQueue = [System.Collections.Generic.List[string]]::new()  # IPs that errored — get one retry
+    $runspacePool = $null
+
     try {
-        Write-Log "Starting adaptive network scan with initial thread count: $currentThreads" -Level ([LogLevel]::INFO)
-        Write-Log "Scan parameters: $($HostList.Count) hosts, $($PortList.Count) ports, discovery method: $DiscoveryMethod" -Level ([LogLevel]::INFO)
-        
-        # Initialize script-level variables for resource monitoring
-        $script:resourceMonitoringActive = $true
-        $script:currentScanThreads = $currentThreads
-        $script:initialWaitCompleted = $false
-        
-        # Start resource monitoring with new logic
-        Start-ResourceMonitor -IntervalSeconds 20 -InitialWaitSeconds 30 -OnThreadAdjustment {
-            param($NewThreadCount, $OldThreadCount, $Reason)
-            Write-Log "Resource monitor adjusted thread count: $OldThreadCount -> $NewThreadCount ($Reason)" -Level ([LogLevel]::INFO)
-            $script:currentScanThreads = $NewThreadCount
+        # Adaptive bounds: grow up to the ceiling, never drop below a sane floor
+        if ($MaxThreadCeiling -le 0) {
+            $sys = Get-SystemResourceSnapshot
+            $MaxThreadCeiling = Get-ThreadCeiling -LogicalProcessors $sys.LogicalProcessors -FreeMemoryMB $sys.FreeMemoryMB -MemoryLimitMB $MemoryLimitMB
         }
-        
-        # Create single runspace pool for all hosts (no batching)
-        Write-Log "Processing all $($HostList.Count) hosts simultaneously with dynamic thread management" -Level ([LogLevel]::INFO)
-        
-        # Note: PowerShell runspace pools cannot be dynamically resized after creation.
-        # The dynamic thread management works by tracking the $script:currentScanThreads variable
-        # which represents the logical thread limit, while the actual runspace pool uses the initial thread count.
-        # This provides resource monitoring and logging without the complexity of recreating pools mid-scan.
-        
-        # Create runspace pool with initial thread count
-        $runspacePool = [runspacefactory]::CreateRunspacePool(1, $currentThreads)
+        $MaxThreadCeiling = [int][math]::Max($MaxThreadCeiling, $currentThreads)
+        $minThreads = [int][math]::Min($currentThreads, 16)
+
+        Write-Log "Starting adaptive network scan: $currentThreads threads (adaptive range $minThreads-$MaxThreadCeiling)" -Level ([LogLevel]::INFO)
+        Write-Log "Scan parameters: $($HostList.Count) hosts, $($PortList.Count) ports ($PortConcurrency probed in parallel per host), discovery method: $DiscoveryMethod, retries: $MaxRetries" -Level ([LogLevel]::INFO)
+
+        # Pool is sized to the ceiling so adaptive increases take effect without a rebuild
+        $runspacePool = [runspacefactory]::CreateRunspacePool(1, $MaxThreadCeiling)
         $runspacePool.Open()
-        
-        # Define the script block for scanning with self-contained functions
+
+        # Resource checks run from this loop (30s warm-up, then every 20s)
+        $nextResourceCheck = (Get-Date).AddSeconds(30)
+
+        # -------------------------------------------------------------------------
+        # Per-host scan scriptblock (self-contained — no external function deps)
+        # Implements:
+        #   - ICMP primary discovery with up to MaxRetries attempts
+        #   - TCP fallback (common ports) with up to MaxRetries attempts on timeouts
+        #   - UDP DNS probe (Aggressive mode only)
+        #   - Hostname resolution (DNS + NetBIOS)
+        #   - MAC addresses from the ARP check, neighbor cache as fallback
+        #   - Parallel port scanning; only timed-out ports are retried
+        #   - Banner grabbing for common services
+        # -------------------------------------------------------------------------
         $scriptBlock = {
-            param($IPAddress, $PortList, $TimeoutMs, $DiscoveryMethod, $ServicePorts, $EnablePortScanning, $EnableServiceDetection, $MaxProbes)
-            
-            # Multi-mode host connectivity test - respects $DiscoveryMethod parameter
-            # ICMP: ping only | TCP: port probes only | Both: ICMP first, TCP fallback | Aggressive: ICMP + TCP + ARP
-            function Test-HostDiscovery {
-                param($IP, $Timeout, $Method, $PortList)
-                
-                $icmpAlive = $false
-                $icmpResponse = 0
-                
-                # --- ICMP probe (skipped in TCP-only mode) ---
-                if ($Method -ne "TCP") {
+            param(
+                $IPAddress,
+                $PortList,
+                $TimeoutMs,
+                $DiscoveryMethod,
+                $ServicePorts,
+                $EnablePortScanning,
+                $EnableServiceDetection,
+                $MaxRetries,
+                $PortConcurrency,
+                [string[]]$ArpMACs,      # every MAC that answered the ARP check for this IP
+                [bool]$ArpChecked,       # the ARP check covered this IP
+                [int]$InterfaceIndex     # adapter that reaches this IP directly (0 = routed)
+            )
+
+            # --- ICMP ping with retry ---
+            function Test-ICMPWithRetry {
+                param($IP, $Timeout, $Retries)
+                for ($attempt = 1; $attempt -le $Retries; $attempt++) {
+                    $ping = $null
                     try {
                         $ping = New-Object System.Net.NetworkInformation.Ping
                         $reply = $ping.Send($IP, $Timeout)
-                        $ping.Dispose()
                         if ($reply.Status -eq "Success") {
-                            $icmpAlive = $true
-                            $icmpResponse = $reply.RoundtripTime
+                            return @{ IsAlive = $true; ResponseTime = $reply.RoundtripTime; Method = "ICMP" }
                         }
+                        # Stop retrying on hard unreachable replies
+                        if ($reply.Status -in @("DestinationNetworkUnreachable", "DestinationHostUnreachable")) { break }
                     }
-                    catch {}
+                    catch { }
+                    finally { if ($ping) { $ping.Dispose() } }
+                    if ($attempt -lt $Retries) { Start-Sleep -Milliseconds 150 }
                 }
-                
-                # Return on ICMP success (unless TCP-only mode)
-                if ($icmpAlive) {
-                    return @{ IsAlive = $true; ResponseTime = $icmpResponse; DiscoveryMethod = "ICMP" }
-                }
-                
-                # --- TCP fallback (Both, TCP, Aggressive) ---
-                if ($Method -ne "ICMP") {
-                    $tcpProbePorts = @($PortList | ForEach-Object {
-                            if ($_ -is [hashtable]) {
-                                if ($_.ContainsKey('Protocol') -and $_.Protocol -eq 'TCP') { $_.Port }
-                                elseif (-not $_.ContainsKey('Protocol')) { $_.Port }
-                            }
-                            else { $_ }
-                        } | Where-Object { $_ -ne $null } | Select-Object -First 8)
-                    
-                    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-                    foreach ($port in $tcpProbePorts) {
-                        $client = $null
-                        try {
+                return @{ IsAlive = $false; ResponseTime = $null; Method = "ICMP" }
+            }
+
+            # --- Parallel TCP connect to a set of ports ---
+            # Returns @{ Port = 'Open' | 'Refused' | 'Timeout'; ... } plus connect times for answered ports.
+            # Only timed-out ports are retried: a refusal (RST) is a definitive answer.
+            function Test-TcpPorts {
+                param($IP, [int[]]$Ports, $Timeout, $Retries, $Concurrency)
+                $state = @{}
+                $rtt = @{}
+                $pending = @($Ports)
+                for ($attempt = 1; $attempt -le $Retries -and $pending.Count -gt 0; $attempt++) {
+                    $timedOut = [System.Collections.Generic.List[int]]::new()
+                    for ($offset = 0; $offset -lt $pending.Count; $offset += $Concurrency) {
+                        $last = [math]::Min($offset + $Concurrency, $pending.Count) - 1
+                        $batch = @($pending[$offset..$last])
+                        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                        $attempts = foreach ($port in $batch) {
                             $client = New-Object System.Net.Sockets.TcpClient
-                            $conn = $client.BeginConnect($IP, $port, $null, $null)
-                            if ($conn.AsyncWaitHandle.WaitOne([int]($Timeout / 2), $false)) {
-                                $client.EndConnect($conn)
-                                $sw.Stop()
-                                return @{ IsAlive = $true; ResponseTime = $sw.ElapsedMilliseconds; DiscoveryMethod = "TCP:$port" }
+                            $task = $null
+                            try { $task = $client.ConnectAsync($IP, [int]$port) } catch { }
+                            @{ Port = [int]$port; Client = $client; Task = $task; DoneMs = $null }
+                        }
+                        # Wait for each connect individually so every port gets its own completion time
+                        $waiting = [System.Collections.Generic.List[hashtable]]::new()
+                        foreach ($a in $attempts) {
+                            if ($a.Task -and $a.Task.IsCompleted) { $a.DoneMs = $sw.ElapsedMilliseconds }
+                            elseif ($a.Task) { $waiting.Add($a) }
+                        }
+                        while ($waiting.Count -gt 0) {
+                            $left = [int]($Timeout - $sw.ElapsedMilliseconds)
+                            if ($left -le 0) { break }
+                            $idx = -1
+                            try { $idx = [System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]@($waiting | ForEach-Object { $_.Task }), $left) } catch { }
+                            if ($idx -lt 0) { break }
+                            $now = $sw.ElapsedMilliseconds
+                            for ($w = $waiting.Count - 1; $w -ge 0; $w--) {
+                                if ($waiting[$w].Task.IsCompleted) { $waiting[$w].DoneMs = $now; $waiting.RemoveAt($w) }
                             }
                         }
-                        catch {}
-                        finally {
-                            if ($client) { $client.Close(); $client.Dispose() }
-                        }
-                    }
-                    $sw.Stop()
-                }
-                
-                # --- ARP check (Aggressive only) ---
-                if ($Method -eq "Aggressive") {
-                    try {
-                        $esc = [regex]::Escape($IP)
-                        $arpHit = arp -a | Where-Object { $_ -match "\b$esc\b" -and $_ -notmatch "incomplete" }
-                        if ($arpHit) {
-                            return @{ IsAlive = $true; ResponseTime = 0; DiscoveryMethod = "ARP" }
-                        }
-                    }
-                    catch {}
-                }
-                
-                return @{ IsAlive = $false; ResponseTime = 0; DiscoveryMethod = "None" }
-            }
-            
-            # Simple port scan
-            function Test-PortOpen {
-                param($IP, $Port, $Timeout)
-                
-                try {
-                    $tcpClient = New-Object System.Net.Sockets.TcpClient
-                    $connection = $tcpClient.BeginConnect($IP, $Port, $null, $null)
-                    $wait = $connection.AsyncWaitHandle.WaitOne($Timeout, $false)
-                    
-                    if ($wait) {
-                        $tcpClient.EndConnect($connection)
-                        $tcpClient.Close()
-                        return $true
-                    }
-                    else {
-                        $tcpClient.Close()
-                        return $false
-                    }
-                }
-                catch {
-                    return $false
-                }
-                finally {
-                    if ($tcpClient) { $tcpClient.Dispose() }
-                }
-            }
-
-            # Multi-probe ARP scan: detects duplicate IPs (same IP answered by different physical devices).
-            # Sends $Probes pings with 250 ms gaps and collects every unique MAC seen in the ARP table.
-            # If more than one MAC is observed, two devices are contending for the same IP address.
-            function Test-DuplicateIPConflict {
-                param($IP, $Timeout, $Probes)
-
-                $observedMACs = @{}
-                $macPattern = '([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})'
-                $escapedIP = [regex]::Escape($IP)
-
-                for ($i = 1; $i -le $Probes; $i++) {
-                    # Force ARP cache refresh via ping
-                    $ping = New-Object System.Net.NetworkInformation.Ping
-                    try { $ping.Send($IP, $Timeout) | Out-Null } catch {}
-                    finally { $ping.Dispose() }
-
-                    # Read ARP table immediately after the ping
-                    try {
-                        $arpLines = arp -a | Where-Object { $_ -match "\b$escapedIP\b" }
-                        foreach ($line in @($arpLines)) {
-                            $parts = ($line -split '\s+') | Where-Object { $_ -match $macPattern }
-                            if ($parts) {
-                                $mac = ($parts | Select-Object -First 1).ToString().ToUpper()
-                                $observedMACs[$mac] = $true
+                        foreach ($a in $attempts) {
+                            $t = $a.Task
+                            if ($t -and $t.IsCompleted -and -not $t.IsFaulted -and -not $t.IsCanceled -and $a.Client.Connected) {
+                                $state[$a.Port] = 'Open'
+                                $rtt[$a.Port] = $a.DoneMs
                             }
-                        }
-                    }
-                    catch {}
-
-                    # Pause between probes so a racing device has time to respond
-                    if ($i -lt $Probes) { Start-Sleep -Milliseconds 250 }
-                }
-
-                $uniqueMACs = @($observedMACs.Keys)
-                return @{
-                    IsDuplicate  = ($uniqueMACs.Count -gt 1)
-                    ObservedMACs = $uniqueMACs
-                    PrimaryMAC   = if ($uniqueMACs.Count -gt 0) { $uniqueMACs[0] } else { $null }
-                }
-            }
-            
-            try {
-                $result = @{
-                    IPAddress           = $IPAddress
-                    MACAddress          = $null
-                    ObservedMACs        = @()
-                    DuplicateIPDetected = $false
-                    IsAlive             = $false
-                    ResponseTime        = 0
-                    OpenPorts           = @()
-                    Services            = @()
-                    ScanTime            = 0
-                    Errors              = @()
-                    Status              = "Unknown"
-                }
-                
-                $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-                
-                # Test connectivity using the configured discovery method
-                $connectivityResult = Test-HostDiscovery -IP $IPAddress -Timeout $TimeoutMs -Method $DiscoveryMethod -PortList $PortList
-                $result.IsAlive = $connectivityResult.IsAlive
-                $result.ResponseTime = $connectivityResult.ResponseTime
-                # Multi-probe MAC collection: runs up to $MaxProbes ARP probes to detect duplicate IPs
-                $dupResult = Test-DuplicateIPConflict -IP $IPAddress -Timeout $TimeoutMs -Probes $MaxProbes
-                $result.MACAddress = $dupResult.PrimaryMAC
-                $result.ObservedMACs = $dupResult.ObservedMACs
-                $result.DuplicateIPDetected = $dupResult.IsDuplicate
-                
-                if ($result.IsAlive) {
-                    $result.Status = "Alive"
-                    
-                    # Perform port scanning only if enabled
-                    if ($EnablePortScanning) {
-                        foreach ($portObj in $PortList) {
-                            $port = if ($portObj -is [hashtable] -and $portObj.ContainsKey('Port')) { $portObj.Port } else { $portObj }
-                            if (Test-PortOpen -IP $IPAddress -Port $port -Timeout $TimeoutMs) {
-                                $result.OpenPorts += $port
-                                # Perform service detection only if enabled
-                                if ($EnableServiceDetection) {
-                                    $serviceInfo = @{
-                                        Port    = $port
-                                        Service = if ($ServicePorts.ContainsKey($port)) { $ServicePorts[$port] } else { "Unknown" }
-                                        IsOpen  = $true
-                                        Banner  = "N/A"
-                                    }
-                                    # Add basic banner grabbing for common services
-                                    try {
-                                        if ($port -eq 80 -or $port -eq 8080) {
-                                            $serviceInfo.Banner = "HTTP Service"
-                                        }
-                                        elseif ($port -eq 443) {
-                                            $serviceInfo.Banner = "HTTPS Service"
-                                        }
-                                        elseif ($port -eq 22) {
-                                            $serviceInfo.Banner = "SSH Service"
-                                        }
-                                        elseif ($port -eq 21) {
-                                            $serviceInfo.Banner = "FTP Service"
-                                        }
-                                    }
-                                    catch {
-                                        $serviceInfo.Banner = "Detection Failed"
-                                    }
-                                    $result.Services += $serviceInfo
+                            elseif ($t -and $t.IsFaulted) {
+                                $se = $t.Exception.InnerException
+                                if ($se -is [System.Net.Sockets.SocketException] -and $se.SocketErrorCode -eq [System.Net.Sockets.SocketError]::ConnectionRefused) {
+                                    $state[$a.Port] = 'Refused'
+                                    $rtt[$a.Port] = $a.DoneMs
                                 }
                                 else {
-                                    # Just record the open port without service details
-                                    $serviceInfo = @{
-                                        Port    = $port
-                                        Service = "Port Open"
-                                        IsOpen  = $true
-                                    }
-                                    $result.Services += $serviceInfo
+                                    # Unreachable/other errors: don't burn retries on it
+                                    $state[$a.Port] = 'Error'
+                                }
+                            }
+                            else {
+                                $state[$a.Port] = 'Timeout'
+                                $timedOut.Add($a.Port)
+                            }
+                            try { $a.Client.Dispose() } catch { }
+                        }
+                    }
+                    $pending = $timedOut.ToArray()
+                    if ($pending.Count -gt 0 -and $attempt -lt $Retries) { Start-Sleep -Milliseconds 100 }
+                }
+                return @{ State = $state; RTT = $rtt }
+            }
+
+            # --- TCP discovery: any open OR refused port proves the host is up ---
+            function Test-TCPProbe {
+                param($IP, $Timeout, $Retries, [int[]]$ProbePorts, $Concurrency)
+                $probe = Test-TcpPorts -IP $IP -Ports $ProbePorts -Timeout $Timeout -Retries $Retries -Concurrency $Concurrency
+                foreach ($port in $ProbePorts) {
+                    if ($probe.State[$port] -in @('Open', 'Refused')) {
+                        return @{ IsAlive = $true; ResponseTime = $probe.RTT[$port]; Method = "TCP:$port ($($probe.State[$port]))"; Probe = $probe }
+                    }
+                }
+                return @{ IsAlive = $false; ResponseTime = $null; Method = "TCP"; Probe = $probe }
+            }
+
+            # --- UDP probe (DNS query to port 53) ---
+            function Test-UDPProbe {
+                param($IP, $Timeout)
+                try {
+                    $udp = New-Object System.Net.Sockets.UdpClient
+                    $udp.Client.ReceiveTimeout = $Timeout
+                    # Minimal DNS query for 'example.com'
+                    $dnsQuery = [byte[]]@(0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d,
+                        0x00, 0x00, 0x01, 0x00, 0x01)
+                    $udp.Send($dnsQuery, $dnsQuery.Length, $IP, 53) | Out-Null
+                    $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+                    $resp = $udp.Receive([ref]$ep)
+                    if ($resp -and $resp.Length -gt 0) { return @{ IsAlive = $true; ResponseTime = $null; Method = "UDP:53" } }
+                }
+                catch { }
+                finally { if ($udp) { try { $udp.Close(); $udp.Dispose() } catch {} } }
+                return @{ IsAlive = $false; ResponseTime = $null; Method = "UDP" }
+            }
+
+            function ConvertTo-NormalizedMAC {
+                param($MACAddress)
+                if ([string]::IsNullOrWhiteSpace($MACAddress)) { return $null }
+                $clean = ($MACAddress.Trim() -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+                if ($clean.Length -ne 12) { return $null }
+                if ($clean -eq '000000000000' -or $clean -eq 'FFFFFFFFFFFF') { return $null }
+                $pairs = for ($i = 0; $i -lt $clean.Length; $i += 2) { $clean.Substring($i, 2) }
+                return ($pairs -join ':')
+            }
+
+            # --- Neighbor cache lookup: fallback only, the cache holds a single MAC per IP ---
+            function Get-CachedMAC {
+                param($IP, $IfIndex)
+                try {
+                    Get-NetNeighbor -AddressFamily IPv4 -IPAddress $IP -InterfaceIndex $IfIndex -ErrorAction SilentlyContinue |
+                    Where-Object { $_.LinkLayerAddress -and "$($_.State)" -in @('Reachable', 'Stale', 'Delay', 'Probe', 'Permanent') } |
+                    ForEach-Object { ConvertTo-NormalizedMAC -MACAddress $_.LinkLayerAddress } |
+                    Select-Object -First 1
+                }
+                catch { }
+            }
+
+            # --- Hostname resolution: DNS first, then NetBIOS fallback ---
+            function Resolve-HostName {
+                param($IP, $TimeoutMs = 2000)
+                # 1. Async DNS PTR lookup with explicit timeout (avoids OS default ~5s block)
+                try {
+                    $task = [System.Net.Dns]::GetHostEntryAsync($IP)
+                    if ($task.Wait($TimeoutMs)) {
+                        $entry = $task.Result
+                        if ($entry -and $entry.HostName -and $entry.HostName -ne $IP) {
+                            return $entry.HostName
+                        }
+                    }
+                }
+                catch { }
+                # 2. NetBIOS name lookup via nbtstat with 3-second timeout
+                try {
+                    $proc = New-Object System.Diagnostics.Process
+                    $proc.StartInfo = New-Object System.Diagnostics.ProcessStartInfo
+                    $proc.StartInfo.FileName = 'nbtstat'
+                    $proc.StartInfo.Arguments = "-A $IP"
+                    $proc.StartInfo.UseShellExecute = $false
+                    $proc.StartInfo.RedirectStandardOutput = $true
+                    $proc.StartInfo.CreateNoWindow = $true
+                    [void]$proc.Start()
+                    if ($proc.WaitForExit(3000)) {
+                        $nbtOut = $proc.StandardOutput.ReadToEnd()
+                        if ($nbtOut) {
+                            $nameLine = ($nbtOut -split "`n") | Select-String -Pattern '<00>\s+UNIQUE' | Select-Object -First 1
+                            if ($nameLine) {
+                                $parts = ($nameLine -split '\s+') | Where-Object { $_ -ne '' }
+                                if ($parts.Count -gt 0) {
+                                    try { $proc.Dispose() } catch {}
+                                    return $parts[0].Trim()
                                 }
                             }
                         }
                     }
+                    else { try { $proc.Kill() } catch {} }
+                    try { $proc.Dispose() } catch {}
                 }
-                else {
-                    $result.Status = "Not Responding"
+                catch { }
+                return $null
+            }
+
+            # --- Banner grab for a known-open port ---
+            function Get-Banner {
+                param($IP, $Port, $Timeout)
+                $tcp = $null
+                try {
+                    $tcp = New-Object System.Net.Sockets.TcpClient
+                    $conn = $tcp.BeginConnect($IP, $Port, $null, $null)
+                    $wait = $conn.AsyncWaitHandle.WaitOne($Timeout, $false)
+                    if (-not $wait) { return $null }
+                    $tcp.EndConnect($conn)
+                    $stream = $tcp.GetStream()
+                    $stream.ReadTimeout = [math]::Min($Timeout, 1500)
+
+                    # Send appropriate probe
+                    switch ($Port) {
+                        80 { $probe = "GET / HTTP/1.0`r`nHost: $IP`r`n`r`n"; $bytes = [System.Text.Encoding]::ASCII.GetBytes($probe); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
+                        8080 { $probe = "GET / HTTP/1.0`r`nHost: $IP`r`n`r`n"; $bytes = [System.Text.Encoding]::ASCII.GetBytes($probe); $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
+                        8443 { }  # Just read
+                        443 { }  # TLS — skip banner read
+                        default { }  # Just read what the server sends
+                    }
+
+                    $buf = New-Object byte[] 2048
+                    $read = $stream.Read($buf, 0, 2048)
+                    if ($read -gt 0) {
+                        $raw = [System.Text.Encoding]::ASCII.GetString($buf, 0, $read)
+                        # For HTTP responses extract the Server header — more reliable than truncating body
+                        if ($raw -match '^HTTP/') {
+                            $serverLine = ($raw -split "`r`n") | Where-Object { $_ -match '^Server:\s*' } | Select-Object -First 1
+                            if ($serverLine) { return ($serverLine -replace '^Server:\s*', '').Trim() }
+                            # Fall back to the HTTP status line
+                            return ($raw -split "`r`n")[0].Trim()
+                        }
+                        return $raw.Substring(0, [math]::Min(200, $raw.Length)).Trim()
+                    }
                 }
-                
+                catch { }
+                finally { if ($tcp) { try { $tcp.Close(); $tcp.Dispose() } catch {} } }
+                return $null
+            }
+
+            # ==================================================================
+            # MAIN HOST SCAN LOGIC
+            # ==================================================================
+            try {
+                $result = @{
+                    IPAddress       = $IPAddress
+                    Hostname        = $null
+                    MACAddress      = $null
+                    IsAlive         = $false
+                    ResponseTime    = $null    # ms; $null = unknown, 0 = under 1 ms
+                    OpenPorts       = @()
+                    Services        = @()
+                    ObservedMACs    = @()
+                    ScanTime        = 0
+                    Errors          = @()
+                    Status          = "Not Responding"
+                    DiscoveryMethod = "None"
+                    ConflictChecked = $false   # true if the active ARP check got an answer for this IP
+                    DuplicateIP     = $false   # true if this IP was answered by more than one MAC (IP conflict / ARP anomaly)
+                    MultipleIPs     = $false   # true if this MAC was seen on another IP
+                }
+
+                $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+                # ---- Discovery phase: method-controlled (ICMP / TCP / Both / Aggressive) ----
+                $discoveryResult = @{ IsAlive = $false; ResponseTime = $null; Method = "None" }
+                $dm = "$DiscoveryMethod"  # Stringify enum for cross-runspace safety
+
+                # A directly connected host that ignored every ARP request is almost certainly absent: try once.
+                # One that answered counts as up regardless of these probes.
+                $arpAnswered = @($ArpMACs | Where-Object { $_ }).Count -gt 0
+                $discoveryRetries = if ($ArpChecked) { 1 } else { $MaxRetries }
+                $portRetries = $MaxRetries
+
+                # ICMP: run unless TCP-only mode
+                if ($dm -ne 'TCP') {
+                    $discoveryResult = Test-ICMPWithRetry -IP $IPAddress -Timeout $TimeoutMs -Retries $discoveryRetries
+                }
+
+                # TCP probe: run if ICMP failed AND method allows TCP
+                if (-not $discoveryResult.IsAlive -and $dm -in @('TCP', 'Both', 'Aggressive')) {
+                    $tcpProbePorts = @(80, 443, 22, 445, 135, 139, 3389, 8080, 53, 25)
+                    # Probes run in parallel, so the full timeout is affordable (Windows needs ~1s to report a refusal)
+                    $discoveryResult = Test-TCPProbe -IP $IPAddress -Timeout $TimeoutMs -Retries $discoveryRetries -ProbePorts $tcpProbePorts -Concurrency $tcpProbePorts.Count
+                }
+
+                # UDP probe: Aggressive mode only
+                if (-not $discoveryResult.IsAlive -and $dm -eq 'Aggressive') {
+                    $discoveryResult = Test-UDPProbe -IP $IPAddress -Timeout ([math]::Min($TimeoutMs, 1000))
+                }
+
+                # An ARP reply proves the host is up even if a firewall drops everything else
+                if (-not $discoveryResult.IsAlive -and $arpAnswered) {
+                    $discoveryResult = @{ IsAlive = $true; ResponseTime = $null; Method = "ARP" }
+                    $portRetries = 1
+                }
+
+                $result.IsAlive = $discoveryResult.IsAlive
+                $result.ResponseTime = $discoveryResult.ResponseTime
+                $result.DiscoveryMethod = $discoveryResult.Method
+
+                if ($result.IsAlive) {
+                    $result.Status = "Alive"
+
+                    # ---- Hostname resolution ----
+                    $result.Hostname = Resolve-HostName -IP $IPAddress -TimeoutMs $TimeoutMs
+
+                    # ---- MAC addresses ----
+                    if ($arpAnswered) {
+                        $result.ObservedMACs = @($ArpMACs)
+                    }
+                    elseif ($InterfaceIndex -gt 0) {
+                        $cached = Get-CachedMAC -IP $IPAddress -IfIndex $InterfaceIndex
+                        if ($cached) { $result.ObservedMACs = @($cached) }
+                    }
+                    if ($result.ObservedMACs.Count -gt 0) { $result.MACAddress = $result.ObservedMACs[0] }
+
+                    # ---- Port scanning ----
+                    if ($EnablePortScanning) {
+                        # Reuse definitive answers from the TCP discovery probe instead of re-testing them
+                        $portState = @{}
+                        if ($discoveryResult.Probe) {
+                            foreach ($k in $discoveryResult.Probe.State.Keys) {
+                                if ($discoveryResult.Probe.State[$k] -in @('Open', 'Refused')) { $portState[[int]$k] = $discoveryResult.Probe.State[$k] }
+                            }
+                        }
+                        $toTest = @($PortList | Where-Object { -not $portState.ContainsKey([int]$_) })
+                        if ($toTest.Count -gt 0) {
+                            $scan = Test-TcpPorts -IP $IPAddress -Ports $toTest -Timeout $TimeoutMs -Retries $portRetries -Concurrency $PortConcurrency
+                            foreach ($k in $scan.State.Keys) { $portState[[int]$k] = $scan.State[$k] }
+                        }
+
+                        foreach ($port in $PortList) {
+                            if ($portState[[int]$port] -eq 'Open') {
+                                $result.OpenPorts += $port
+
+                                $serviceInfo = @{
+                                    Port    = $port
+                                    Service = if ($ServicePorts.ContainsKey($port)) { $ServicePorts[$port] } else { "Unknown" }
+                                    IsOpen  = $true
+                                    Banner  = "N/A"
+                                }
+
+                                if ($EnableServiceDetection) {
+                                    # Skip banner on TLS ports (443/8443/636/993/995) as raw read returns garbage
+                                    if ($port -notin @(443, 8443, 636, 993, 995)) {
+                                        $banner = Get-Banner -IP $IPAddress -Port $port -Timeout $TimeoutMs
+                                        if ($banner) {
+                                            $serviceInfo.Banner = $banner
+                                            # Refine service name from banner (first match wins: specific before generic)
+                                            switch -Regex ($banner) {
+                                                'nginx' { $serviceInfo.Service = "nginx"; break }
+                                                'Apache' { $serviceInfo.Service = "Apache HTTP"; break }
+                                                'Microsoft-IIS' { $serviceInfo.Service = "IIS"; break }
+                                                'OpenSSH' { $serviceInfo.Service = "OpenSSH"; break }
+                                                'vsftpd' { $serviceInfo.Service = "vsftpd"; break }
+                                                'ProFTPD' { $serviceInfo.Service = "ProFTPD"; break }
+                                                'Postfix' { $serviceInfo.Service = "Postfix SMTP"; break }
+                                                'Exim' { $serviceInfo.Service = "Exim SMTP"; break }
+                                                '220.*FTP' { $serviceInfo.Service = "FTP"; break }
+                                                'SSH-' { $serviceInfo.Service = "SSH"; break }
+                                                'RFB ' { $serviceInfo.Service = "VNC"; break }
+                                                'Redis' { $serviceInfo.Service = "Redis"; break }
+                                            }
+                                            # Extract product version (not the protocol version of an HTTP status line)
+                                            if ($banner -notmatch '^HTTP/\d' -and $banner -match '(\d+\.\d+[\.\d]*)') { $serviceInfo.Version = $matches[1] }
+                                        }
+                                    }
+                                    else {
+                                        $serviceInfo.Banner = "TLS/SSL (banner skipped)"
+                                    }
+                                }
+
+                                $result.Services += $serviceInfo
+                            }
+                        }
+                    }
+                }
+
                 $stopwatch.Stop()
                 $result.ScanTime = $stopwatch.ElapsedMilliseconds
-                
                 return $result
             }
             catch {
-                return @{
-                    IPAddress  = $IPAddress
-                    MACAddress = $null
-                    IsAlive    = $false
-                    Error      = $_.Exception.Message
-                    Status     = "Error"
-                }
+                throw   # surfaces in EndInvoke, which queues the host for the retry pass
             }
+        }  # end $scriptBlock
+
+        # -----------------------------------------------------------------------
+        # Start the scan of one host in the given pool
+        # -----------------------------------------------------------------------
+        $startHostJob = {
+            param($HostIP, $Pool)
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $Pool
+            [void]$ps.AddScript($scriptBlock)
+            [void]$ps.AddParameters(@{
+                    IPAddress              = $HostIP
+                    PortList               = $PortList
+                    TimeoutMs              = $TimeoutMs
+                    DiscoveryMethod        = $DiscoveryMethod
+                    ServicePorts           = $Global:ServicePorts
+                    EnablePortScanning     = $EnablePortScanning
+                    EnableServiceDetection = $EnableServiceDetection
+                    MaxRetries             = $MaxRetries
+                    PortConcurrency        = $PortConcurrency
+                    ArpMACs                = [string[]]@($ArpSurvey.MACs[$HostIP] | Where-Object { $_ })
+                    ArpChecked             = [bool]$ArpSurvey.Checked[$HostIP]
+                    InterfaceIndex         = [int]$ArpSurvey.InterfaceIndex[$HostIP]
+                })
+            return @{ PS = $ps; Handle = $ps.BeginInvoke(); HostIP = $HostIP }
         }
-        
-        # Create and start jobs for all hosts at once
-        $jobs = @()
-        Write-Log "Creating $($HostList.Count) scanning jobs..." -Level ([LogLevel]::INFO)
-        
-        foreach ($hostIP in $HostList) {
-            $powerShell = [powershell]::Create()
-            $powerShell.RunspacePool = $runspacePool
-            $powerShell.AddScript($scriptBlock).AddParameter("IPAddress", $hostIP).AddParameter("PortList", $PortList).AddParameter("TimeoutMs", $TimeoutMs).AddParameter("DiscoveryMethod", $DiscoveryMethod).AddParameter("ServicePorts", $Global:ServicePorts).AddParameter("EnablePortScanning", $EnablePortScanning).AddParameter("EnableServiceDetection", $EnableServiceDetection).AddParameter("MaxProbes", $MaxProbes) | Out-Null
-            
-            $jobs += @{
-                PowerShell = $powerShell
-                Handle     = $powerShell.BeginInvoke()
-                HostIP     = $hostIP
-            }
-        }
-        
-        Write-Log "All jobs created. Monitoring completion with dynamic thread management..." -Level ([LogLevel]::INFO)
-        
-        # Wait for jobs to complete with progress monitoring and dynamic thread adjustment
+
+        # -----------------------------------------------------------------------
+        # Submit jobs in batches to avoid creating tens-of-thousands of runspace
+        # objects at once (critical for /16 or larger ranges)
+        # -----------------------------------------------------------------------
+        $allJobs = [System.Collections.Generic.List[hashtable]]::new()
         $completedJobs = 0
         $lastProgressReport = Get-Date
-        
-        while ($completedJobs -lt $jobs.Count) {
-            Start-Sleep -Milliseconds 100
-            
-            # Check for completed jobs
-            for ($i = 0; $i -lt $jobs.Count; $i++) {
-                if ($jobs[$i].Handle.IsCompleted -and $jobs[$i].PowerShell) {
+        $hostIndex = 0
+
+        while ($hostIndex -lt $HostList.Count -or $allJobs.Count -gt 0) {
+
+            # Periodic resource check adjusts concurrency for the next fill
+            if ((Get-Date) -ge $nextResourceCheck) {
+                $currentThreads = Update-AdaptiveThreadCount -CurrentThreads $currentThreads -MinThreads $minThreads -MaxThreads $MaxThreadCeiling
+                $nextResourceCheck = (Get-Date).AddSeconds(20)
+            }
+
+            # Fill up to the current concurrency limit
+            $activeConcurrencyLimit = $currentThreads
+            while ($hostIndex -lt $HostList.Count -and $allJobs.Count -lt $activeConcurrencyLimit) {
+                $hostIP = $HostList[$hostIndex++]
+                $allJobs.Add((& $startHostJob $hostIP $runspacePool))
+            }
+
+            Start-Sleep -Milliseconds 80
+
+            # Harvest completed jobs
+            for ($i = $allJobs.Count - 1; $i -ge 0; $i--) {
+                $job = $allJobs[$i]
+                if ($job.Handle.IsCompleted) {
                     try {
-                        $result = $jobs[$i].PowerShell.EndInvoke($jobs[$i].Handle)
-                        $allResults += $result
-                        
-                        if ($result.IsAlive) {
-                            $Global:ScriptConfig.TotalOpenPorts += $result.OpenPorts.Count
-                        }
+                        $res = $job.PS.EndInvoke($job.Handle)
+                        if ($res) { $allResults.AddRange([object[]]$res) }
                     }
                     catch {
-                        Write-Log "Job completion error for $($jobs[$i].HostIP): $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
-                        $allResults += @{
-                            IPAddress  = $jobs[$i].HostIP
-                            MACAddress = $null
-                            IsAlive    = $false
-                            Error      = $_.Exception.Message
-                            Status     = "JobError"
-                        }
+                        Write-Log "Job error for $($job.HostIP): $($_.Exception.Message) — queued for retry" -Level ([LogLevel]::WARNING)
+                        $retryQueue.Add($job.HostIP)  # Retry once; don't record as failed yet
                     }
                     finally {
-                        $jobs[$i].PowerShell.Dispose()
-                        $jobs[$i].PowerShell = $null
+                        try { $job.PS.Dispose() } catch {}
+                        $allJobs.RemoveAt($i)
                         $completedJobs++
                     }
                 }
             }
-            
-            # Progress reporting every 30 seconds
+
+            # Progress every 30 seconds with ETA
             $now = Get-Date
             if (($now - $lastProgressReport).TotalSeconds -ge 30) {
-                $percentComplete = [math]::Round(($completedJobs / $HostList.Count) * 100, 1)
-                $message = "Progress: $completedJobs/$($HostList.Count) hosts completed " + $percentComplete + "%, running $($script:currentScanThreads) threads"
-                Write-Log $message -Level ([LogLevel]::INFO)
+                $pct = [math]::Round(($completedJobs / $HostList.Count) * 100, 1)
+                $elapsedSec = ($now - $scanStartTime).TotalSeconds
+                $etaStr = if ($completedJobs -gt 0) {
+                    $remainingHosts = $HostList.Count - $completedJobs
+                    $rate = $completedJobs / $elapsedSec   # hosts/sec
+                    "$([math]::Round($remainingHosts / $rate / 60, 1))min"
+                }
+                else { '?' }
+                Write-Log "Progress: $completedJobs/$($HostList.Count) hosts ($pct%) | Active jobs: $($allJobs.Count) | Threads: $currentThreads | ETA: $etaStr" -Level ([LogLevel]::INFO)
                 $lastProgressReport = $now
             }
         }
-        
+
         # Cleanup runspace pool
         $runspacePool.Close()
         $runspacePool.Dispose()
-        
+        $runspacePool = $null
+
+        # -----------------------------------------------------------------------
+        # Retry pass — re-scan hosts that threw a job error in the main loop
+        # -----------------------------------------------------------------------
+        if ($retryQueue.Count -gt 0) {
+            Write-Log "Retrying $($retryQueue.Count) host(s) that errored during initial scan..." -Level ([LogLevel]::INFO)
+            $retryPoolSize = [math]::Min($retryQueue.Count, 50)
+            $retryPool = [runspacefactory]::CreateRunspacePool(1, $retryPoolSize)
+            $retryPool.Open()
+            $retryJobs = [System.Collections.Generic.List[hashtable]]::new()
+
+            foreach ($retryIP in $retryQueue) {
+                $retryJobs.Add((& $startHostJob $retryIP $retryPool))
+            }
+
+            foreach ($rJob in $retryJobs) {
+                try {
+                    $res = $rJob.PS.EndInvoke($rJob.Handle)
+                    if ($res) { $allResults.AddRange([object[]]$res) }
+                }
+                catch {
+                    Write-Log "Retry also failed for $($rJob.HostIP): $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
+                    $allResults.Add(@{
+                            IPAddress = $rJob.HostIP; Hostname = $null; MACAddress = $null
+                            IsAlive = $false; Status = "JobError"; Errors = @($_.Exception.Message)
+                            OpenPorts = @(); Services = @(); ScanTime = 0
+                        })
+                }
+                finally { try { $rJob.PS.Dispose() } catch {} }
+            }
+
+            $retryPool.Close()
+            $retryPool.Dispose()
+            Write-Log "Retry pass complete." -Level ([LogLevel]::INFO)
+        }
+
+        # -----------------------------------------------------------------------
+        # Second ARP check: catches devices that joined or answered during the scan
+        # -----------------------------------------------------------------------
+        Invoke-ArpSweep -Survey $ArpSurvey -Label 'ARP check 2/2'
+        foreach ($r in $allResults) {
+            $macs = $ArpSurvey.MACs[$r.IPAddress]
+            if ($macs) {
+                $r.ObservedMACs = $macs.ToArray()
+                $r.MACAddress = $macs[0]
+                $r.ConflictChecked = [bool]$ArpSurvey.Checked[$r.IPAddress]
+                if (-not $r.IsAlive) {
+                    $r.IsAlive = $true
+                    $r.Status = "Alive"
+                    $r.DiscoveryMethod = "ARP"
+                }
+            }
+        }
+
+        # -----------------------------------------------------------------------
+        # Post-scan: detect devices with multiple IPs and same-IP multiple MACs
+        # -----------------------------------------------------------------------
+        $anomalySummary = Get-NetworkAnomalySummary -Results $allResults
+
+        foreach ($r in $allResults) {
+            if ($r.IsAlive) {
+                $observedMacs = @()
+                if ($r.ObservedMACs) {
+                    $observedMacs = @(
+                        $r.ObservedMACs |
+                        ForEach-Object { ConvertTo-NormalizedMAC -MACAddress $_ } |
+                        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                        Sort-Object -Unique
+                    )
+                }
+                elseif ($r.MACAddress) {
+                    $normalized = ConvertTo-NormalizedMAC -MACAddress $r.MACAddress
+                    if ($normalized) {
+                        $observedMacs = @($normalized)
+                    }
+                }
+
+                if (-not $r.MACAddress -and $observedMacs.Count -gt 0) {
+                    $r.MACAddress = $observedMacs[0]
+                }
+
+                $r.MultipleIPs = $false
+                foreach ($mac in $observedMacs) {
+                    if ($anomalySummary.MacToIPs.Contains($mac) -and $anomalySummary.MacToIPs[$mac].Count -gt 1) {
+                        $r.MultipleIPs = $true
+                        break
+                    }
+                }
+
+                $r.DuplicateIP = (
+                    -not [string]::IsNullOrWhiteSpace($r.IPAddress) -and
+                    $anomalySummary.IPToMACs.Contains($r.IPAddress) -and
+                    $anomalySummary.IPToMACs[$r.IPAddress].Count -gt 1
+                )
+            }
+        }
+
         # Final statistics
         $totalElapsed = (Get-Date) - $scanStartTime
-        $liveHosts = ($allResults | Where-Object { $_.IsAlive }).Count
+        $liveHosts = @($allResults | Where-Object { $_.IsAlive }).Count
         $totalOpenPorts = ($allResults | Where-Object { $_.OpenPorts } | ForEach-Object { $_.OpenPorts.Count } | Measure-Object -Sum).Sum
-        
-        # Update global configuration counters
+        if (-not $totalOpenPorts) { $totalOpenPorts = 0 }
+
         $Global:ScriptConfig.ScannedHosts = $HostList.Count
         $Global:ScriptConfig.LiveHosts = $liveHosts
         $Global:ScriptConfig.TotalOpenPorts = $totalOpenPorts
-        
+
         Write-Log "Adaptive scan completed successfully!" -Level ([LogLevel]::INFO)
         Write-Log "  - Total time: $([math]::Round($totalElapsed.TotalMinutes, 1)) minutes" -Level ([LogLevel]::INFO)
         Write-Log "  - Hosts scanned: $($HostList.Count)" -Level ([LogLevel]::INFO)
         Write-Log "  - Live hosts found: $liveHosts" -Level ([LogLevel]::INFO)
         Write-Log "  - Total open ports: $totalOpenPorts" -Level ([LogLevel]::INFO)
-        Write-Log "  - Final thread count: $($script:currentScanThreads)" -Level ([LogLevel]::INFO)
+        Write-Log "  - Final thread count: $currentThreads" -Level ([LogLevel]::INFO)
         
-        return $allResults
+        return $allResults.ToArray()
     }
     catch {
         Write-Log "Adaptive network scan failed: $($_.Exception.Message)" -Level ([LogLevel]::ERROR)
         throw
     }
     finally {
-        # Stop resource monitoring
-        Stop-ResourceMonitor
-        $script:resourceMonitoringActive = $false
-        
-        Write-Log "Resource monitoring stopped and cleanup completed" -Level ([LogLevel]::INFO)
-    }
-}
-
-function Update-ActiveScanThreads {
-    <#
-    .SYNOPSIS
-        Placeholder function for dynamic thread pool resizing
-        Can be extended for actual runspace pool resizing if supported by the platform
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [int]$NewThreadCount,
-        
-        [Parameter()]
-        [string]$Reason = "Resource optimization"
-    )
-    
-    try {
-        # Update the global thread count variable
-        $script:currentScanThreads = $NewThreadCount
-        
-        Write-Log "Thread count updated to $NewThreadCount threads ($Reason)" -Level ([LogLevel]::INFO)
-        
-        # Future enhancement: Implement actual runspace pool resizing
-        # This would require more complex runspace management
-        # For now, this serves as a placeholder and logging mechanism
-        
-        return $NewThreadCount
-    }
-    catch {
-        Write-Log "Failed to update thread count: $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
-        return $script:currentScanThreads
-    }
-}
-
-function Get-SystemPerformanceTier {
-    <#
-    .SYNOPSIS
-        Dynamically determine system performance tier based on actual hardware resources
-        No hardcoded assumptions - works on any system configuration
-    #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [int]$LogicalProcessors,
-        
-        [Parameter(Mandatory = $true)]
-        [double]$FreeMemoryMB
-    )
-    
-    try {
-        # Calculate system performance score based on CPU and Memory
-        # CPU component (0-50 points) - logarithmic scaling to handle extreme systems
-        $cpuScore = if ($LogicalProcessors -le 1) { 5 }
-        elseif ($LogicalProcessors -le 2) { 10 }
-        elseif ($LogicalProcessors -le 4) { 20 }
-        elseif ($LogicalProcessors -le 8) { 30 }
-        elseif ($LogicalProcessors -le 16) { 40 }
-        elseif ($LogicalProcessors -le 32) { 45 }
-        else { 50 }  # 32+ cores = maximum CPU score
-        
-        # Memory component (0-50 points) - progressive scaling
-        $memoryScore = if ($FreeMemoryMB -lt 1024) { 5 }        # <1GB free
-        elseif ($FreeMemoryMB -lt 2048) { 10 }     # 1-2GB free
-        elseif ($FreeMemoryMB -lt 4096) { 20 }     # 2-4GB free
-        elseif ($FreeMemoryMB -lt 8192) { 30 }     # 4-8GB free
-        elseif ($FreeMemoryMB -lt 16384) { 40 }    # 8-16GB free
-        elseif ($FreeMemoryMB -lt 32768) { 45 }    # 16-32GB free
-        else { 50 }                                # 32GB+ free = maximum memory score
-        
-        # Calculate total performance score (0-100)
-        $totalScore = $cpuScore + $memoryScore
-        
-        # Determine tier based on total score
-        $tier = if ($totalScore -ge 90) { "Ultra" }        # 90-100: Maximum performance systems
-        elseif ($totalScore -ge 70) { "High" }      # 70-89: High performance systems
-        elseif ($totalScore -ge 50) { "Medium" }    # 50-69: Medium-range systems
-        elseif ($totalScore -ge 30) { "Low" }       # 30-49: Low-end systems
-        else { "Minimal" }                          # 0-29: Minimal/embedded systems
-        
-        Write-Log "System Performance Analysis:" -Level ([LogLevel]::DEBUG)
-        Write-Log "  - CPU Score: $cpuScore/50" -Level ([LogLevel]::DEBUG)
-        Write-Log "  - RAM Score: $memoryScore/50" -Level ([LogLevel]::DEBUG)
-        Write-Log "  - Total Score: $totalScore/100" -Level ([LogLevel]::DEBUG)
-        Write-Log "  - Performance Tier: $tier" -Level ([LogLevel]::DEBUG)
-        
-        return $tier
-    }
-    catch {
-        Write-Log "Error determining system performance tier: $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
-        return "Medium"  # Safe fallback
+        # Make sure the pool is released even if the scan failed midway
+        if ($runspacePool) {
+            try { $runspacePool.Close(); $runspacePool.Dispose() } catch { }
+        }
     }
 }
 
 #endregion
 
-function Find-IPConflicts {
+#region 5. REPORTING & OUTPUT
+
+function Format-Latency {
     <#
     .SYNOPSIS
-        Detect two kinds of IP conflicts:
-          Type A (SameMAC_MultipleIPs)      - One MAC appears on multiple IPs
-          Type B (DuplicateIP_MultipleMACs) - One IP is claimed by multiple devices (different MACs seen across probes)
+        Render a result's response time: "N ms", "<1 ms" for sub-millisecond replies, "N/A" if unknown
     #>
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory = $true)]
-        [array]$ScanResults
-    )
-    
-    $conflicts = @()
-    
-    try {
-        Write-Log "Analyzing scan results for IP conflicts (Type-A and Type-B)..." -Level ([LogLevel]::INFO)
-        
-        # --- Type A: Same MAC responding to multiple different IPs ---
-        $macGroups = $ScanResults |
-        Where-Object { $_.IsAlive -and $_.MACAddress -and $_.MACAddress -notin @('N/A', $null, '') } |
-        Group-Object -Property MACAddress
-        
-        foreach ($group in $macGroups) {
-            if ($group.Count -gt 1) {
-                $ips = @($group.Group | ForEach-Object { $_.IPAddress })
-                $conflicts += @{
-                    ConflictType   = 'SameMAC_MultipleIPs'
-                    MACAddress     = $group.Name
-                    ConflictingIPs = $ips
-                    ObservedMACs   = @($group.Name)
-                    IPCount        = $group.Count
-                    Description    = "MAC $($group.Name) is responding to $($group.Count) different IP addresses."
-                }
-                Write-Log "TYPE-A CONFLICT: MAC $($group.Name) found on $($group.Count) IPs: $($ips -join ', ')" -Level ([LogLevel]::WARNING)
-            }
-        }
-        
-        # --- Type B: Same IP answered by different MACs across repeated probes ---
-        foreach ($r in $ScanResults) {
-            if ($r.IsAlive -and $r.DuplicateIPDetected -and $r.ObservedMACs -and $r.ObservedMACs.Count -gt 1) {
-                $conflicts += @{
-                    ConflictType   = 'DuplicateIP_MultipleMACs'
-                    MACAddress     = $r.ObservedMACs -join ', '
-                    ConflictingIPs = @($r.IPAddress)
-                    ObservedMACs   = @($r.ObservedMACs)
-                    IPCount        = 1
-                    Description    = "IP $($r.IPAddress) was answered by $($r.ObservedMACs.Count) different MACs. Two devices are likely assigned the same IP."
-                }
-                Write-Log "TYPE-B CONFLICT (DUPLICATE IP): $($r.IPAddress) answered by MACs: $($r.ObservedMACs -join ', ')" -Level ([LogLevel]::WARNING)
-            }
-        }
-        
-        if ($conflicts.Count -eq 0) {
-            Write-Log "No IP conflicts detected." -Level ([LogLevel]::INFO)
-        }
-        else {
-            $typeA = @($conflicts | Where-Object { $_.ConflictType -eq 'SameMAC_MultipleIPs' }).Count
-            $typeB = @($conflicts | Where-Object { $_.ConflictType -eq 'DuplicateIP_MultipleMACs' }).Count
-            Write-Log "$($conflicts.Count) conflict(s): $typeA Type-A (same MAC / multiple IPs), $typeB Type-B (duplicate IP / multiple MACs)" -Level ([LogLevel]::WARNING)
-        }
-        
-        return $conflicts
-    }
-    catch {
-        Write-Log "Error during IP conflict analysis: $($_.Exception.Message)" -Level ([LogLevel]::ERROR)
-        return @()
-    }
+    param($Result)
+    if (-not $Result.IsAlive -or $null -eq $Result.ResponseTime) { return 'N/A' }
+    if ([double]$Result.ResponseTime -lt 1) { return '<1 ms' }
+    return "$($Result.ResponseTime) ms"
 }
-
-#region 6. REPORTING & OUTPUT
 
 function Export-ScanResults {
     <#
@@ -2910,10 +2374,7 @@ function Export-ScanResults {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [array]$Results,
-        
-        [Parameter()]
-        [array]$Conflicts = @()
+        [array]$Results
     )
     
     try {
@@ -2933,13 +2394,87 @@ function Export-ScanResults {
         
         # Prepare dynamic values for HTML template
         $totalHosts = if ($Global:ScriptConfig.TotalHosts) { $Global:ScriptConfig.TotalHosts } else { $Results.Count }
-        $liveHosts = if ($Global:ScriptConfig.LiveHosts) { $Global:ScriptConfig.LiveHosts } else { ($Results | Where-Object { $_.IsAlive }).Count }
+        $liveHosts = if ($Global:ScriptConfig.LiveHosts) { $Global:ScriptConfig.LiveHosts } else { @($Results | Where-Object { $_.IsAlive }).Count }
         $totalOpenPorts = if ($Global:ScriptConfig.TotalOpenPorts) { $Global:ScriptConfig.TotalOpenPorts } else { ($Results | Where-Object { $_.OpenPorts } | ForEach-Object { $_.OpenPorts.Count } | Measure-Object -Sum).Sum }
-        $conflictCount = if ($Conflicts) { $Conflicts.Count } else { 0 }
         
         # Generate HTML report using proper PowerShell string building techniques
         $scanRange = if ($script:NetworkRange) { $script:NetworkRange } else { "Interactive Scan" }
         $currentDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        
+        # Build the multi-IP / duplicate-IP anomaly section
+        $anomalySummary = Get-NetworkAnomalySummary -Results $sortedResults
+        
+        $multiIPRows = New-Object System.Text.StringBuilder
+        foreach ($entry in $anomalySummary.MultiIPDevices) {
+            $safeMac = [System.Web.HttpUtility]::HtmlEncode($entry.Key)
+            $safeIPs = [System.Web.HttpUtility]::HtmlEncode(($entry.Value -join ', '))
+            [void]$multiIPRows.AppendLine("<tr><td>$safeMac</td><td>$safeIPs</td><td>Device with multiple IPs</td></tr>")
+        }
+        
+        $dupMACRows = New-Object System.Text.StringBuilder
+        foreach ($entry in $anomalySummary.DuplicateIPHosts) {
+            $safeIP = [System.Web.HttpUtility]::HtmlEncode($entry.Key)
+            $safeMACs = [System.Web.HttpUtility]::HtmlEncode(($entry.Value -join ', '))
+            [void]$dupMACRows.AppendLine("<tr><td>$safeIP</td><td>$safeMACs</td><td>Possible IP conflict</td></tr>")
+        }
+        
+        $eventRows = New-Object System.Text.StringBuilder
+        foreach ($entry in $Global:ScriptConfig.ConflictEvents) {
+            $safeEventMAC = [System.Web.HttpUtility]::HtmlEncode("$($entry.MACAddress)")
+            [void]$eventRows.AppendLine("<tr><td>$($entry.Time.ToString('yyyy-MM-dd HH:mm:ss'))</td><td>$($entry.IPAddress)</td><td>$safeEventMAC</td></tr>")
+        }
+
+        $hasAnomalies = ($multiIPRows.Length -gt 0) -or ($dupMACRows.Length -gt 0) -or ($eventRows.Length -gt 0)
+        
+        $coverage = Get-ConflictCoverage -Results $sortedResults
+        $safeCoverage = [System.Web.HttpUtility]::HtmlEncode($coverage.Text)
+        $anomalyContent = "        <p style=`"margin:8px 0;font-size:0.9em;`"><strong>IP conflict check:</strong> $safeCoverage</p>`n"
+        if ($coverage.Unchecked.Count -gt 0) {
+            $safeUnchecked = [System.Web.HttpUtility]::HtmlEncode($coverage.Unchecked -join ', ')
+            $anomalyContent += "        <details style=`"font-size:0.85em;`"><summary>Live hosts not checked ($($coverage.Unchecked.Count))</summary>$safeUnchecked</details>`n"
+        }
+        if ($hasAnomalies) {
+            $anomalyContent += @"
+        <div class="anomaly-section">
+            <div class="anomaly-header">Network Anomalies &mdash; Multi-IP Devices &amp; Multiple MACs per IP</div>
+            <div class="anomaly-body">
+"@
+            if ($multiIPRows.Length -gt 0) {
+                $anomalyContent += @"
+
+                <h4 style="margin:6px 0 4px 0;font-size:0.9em;">Devices with Multiple IPs (same MAC)</h4>
+                <table>
+                    <thead><tr><th>MAC Address</th><th>IP Addresses</th><th>Note</th></tr></thead>
+                    <tbody>$($multiIPRows.ToString())</tbody>
+                </table>
+"@
+            }
+            if ($dupMACRows.Length -gt 0) {
+                $anomalyContent += @"
+
+                <h4 style="margin:10px 0 4px 0;font-size:0.9em;">IP Conflicts: IPs answered by more than one MAC</h4>
+                <table>
+                    <thead><tr><th>IP Address</th><th>MAC Addresses</th><th>Note</th></tr></thead>
+                    <tbody>$($dupMACRows.ToString())</tbody>
+                </table>
+"@
+            }
+            if ($eventRows.Length -gt 0) {
+                $anomalyContent += @"
+
+                <h4 style="margin:10px 0 4px 0;font-size:0.9em;">Conflicts Windows logged for this PC (last 7 days, possibly on another network)</h4>
+                <table>
+                    <thead><tr><th>Time</th><th>IP Address</th><th>Other MAC</th></tr></thead>
+                    <tbody>$($eventRows.ToString())</tbody>
+                </table>
+"@
+            }
+            $anomalyContent += @"
+
+            </div>
+        </div>
+"@
+        }
         
         # Build HTML content using proper PowerShell here-string syntax
         $htmlTemplate = @"
@@ -2950,227 +2485,205 @@ function Export-ScanResults {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Enhanced Network Scan Report</title>
     <style>
+        * { box-sizing: border-box; }
         body {
             font-family: Arial, sans-serif;
-            margin: 4px;
+            margin: 0;
+            padding: 4px;
             background: #f5f5f5;
         }
         .container {
-            max-width: 100vw;
+            width: 100%;
+            max-width: 100%;
             margin: 0;
             background: white;
-            padding: 6px 6px 12px 6px;
+            padding: 8px;
             border-radius: 6px;
-            box-shadow: 0 1px 4px rgba(0,0,0,0.07);
+            box-shadow: 0 1px 6px rgba(0,0,0,0.1);
         }
         .header {
             text-align: center;
             background: #2c3e50;
             color: white;
-            padding: 12px 4px 12px 4px;
-            margin: -6px -6px 10px -6px;
+            padding: 12px 8px;
+            margin: -8px -8px 8px -8px;
             border-radius: 6px 6px 0 0;
         }
+        .header h1 { margin: 0 0 4px 0; font-size: 1.4em; }
+        .header p { margin: 0; font-size: 0.85em; opacity: 0.9; }
         .stats {
             display: flex;
-            justify-content: space-around;
-            margin: 10px 0 8px 0;
+            justify-content: center;
+            gap: 8px;
+            margin: 8px 0;
             flex-wrap: wrap;
-            gap: 6px;
         }
         .stat-card {
             text-align: center;
-            padding: 8px 6px;
+            padding: 8px 12px;
             background: #ecf0f1;
-            border-radius: 4px;
-            min-width: 90px;
-            margin: 0;
-            flex: 1 1 90px;
+            border-radius: 5px;
+            flex: 1 1 auto;
+            min-width: 100px;
         }
-        .stat-number { 
-            font-size: 24px; 
-            font-weight: bold; 
-            color: #2c3e50; 
+        .stat-number {
+            font-size: 1.3em;
+            font-weight: bold;
+            color: #2c3e50;
         }
-        .stat-label { 
-            color: #666; 
-            margin-top: 5px; 
-            font-size: 12px;
+        .stat-label {
+            color: #666;
+            margin-top: 2px;
+            font-size: 0.75em;
         }
-        .controls { 
-            margin: 20px 0; 
+        .controls {
+            margin: 8px 0;
             text-align: center;
         }
-        .control-btn { 
-            background: #3498db; 
-            color: white; 
-            border: none; 
-            padding: 10px 15px; 
-            margin: 5px; 
-            border-radius: 4px; 
-            cursor: pointer; 
-            font-size: 14px;
-        }
-        .control-btn:hover { 
-            background: #2980b9; 
-        }
-        .table-container {
-            margin-top: 8px;
+        .control-btn {
+            background: #3498db;
+            color: white;
+            border: none;
+            padding: 8px 12px;
+            margin: 3px;
             border-radius: 4px;
-            overflow: hidden;
-            box-shadow: 0 1px 4px rgba(0,0,0,0.07);
+            cursor: pointer;
+            font-size: 13px;
         }
-        .table-header-box {
-            background: #34495e;
-            border-radius: 4px 4px 0 0;
-            padding: 0;
-            margin: 0 0 4px 0;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.07);
-        }
-        .table-body-box {
-            background: white;
+        .control-btn:hover { background: #2980b9; }
+        .table-wrapper {
+            margin-top: 8px;
             border: 1px solid #ddd;
-            border-radius: 0 0 4px 4px;
-            max-height: 60vh;
+            border-radius: 6px;
+            overflow: hidden;
+            max-height: 74vh;
             overflow-y: auto;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.07);
         }
         table {
             width: 100%;
-            border-collapse: separate;
-            border-spacing: 0;
-            margin: 0;
-        }
-        .header-table {
-            margin: 0;
-            background: #34495e;
-        }
-        .body-table {
-            margin: 0;
+            border-collapse: collapse;
+            table-layout: auto;
         }
         th, td {
-            padding: 8px 6px;
-            border-right: 1px solid #e0e0e0;
-            border-bottom: 1px solid #eee;
-            text-align: left !important;
+            padding: 6px 8px;
+            text-align: left;
+            border: none;
+            white-space: nowrap;
         }
-        th:last-child, td:last-child {
-            border-right: none;
-        }
-        /* Column width: match header and body exactly */
-        .header-table th:nth-child(1), .body-table td:nth-child(1) { width: 15%; }
-        .header-table th:nth-child(2), .body-table td:nth-child(2) { width: 15%; }
-        .header-table th:nth-child(3), .body-table td:nth-child(3) { width: 20%; }
-        .header-table th:nth-child(4), .body-table td:nth-child(4) { width: 25%; }
-        .header-table th:nth-child(5), .body-table td:nth-child(5) { width: 20%; }
-        .header-table th:nth-child(6), .body-table td:nth-child(6) { width: 8%; }
-        .header-table th:nth-child(7), .body-table td:nth-child(7) { width: auto; }
-        th { 
-            background: #34495e; 
-            color: white; 
+        td { border-bottom: 1px solid #eee; }
+        td:nth-child(5), td:nth-child(6) { white-space: normal; word-break: break-word; }
+        th {
+            background: #34495e;
+            color: white;
             font-weight: bold;
-            border-bottom: 2px solid #2c3e50;
+            font-size: 0.85em;
+            position: sticky;
+            top: 0;
+            z-index: 2;
         }
-        td {
-            border-bottom: 1px solid #eee;
+        tr.filter-row th {
+            top: 30px;
+            z-index: 2;
+            padding: 3px 4px;
+            background: #3d566e;
         }
-        tbody tr:hover { 
-            background: #f8f9fa; 
+        tr.filter-row input {
+            width: 100%;
+            padding: 3px 5px;
+            border: 1px solid #7f8c8d;
+            border-radius: 3px;
+            font-size: 11px;
+            background: #ecf0f1;
+            color: #2c3e50;
+            outline: none;
         }
-        tbody tr:nth-child(even) {
-            background: #fafafa;
+        tr.filter-row input:focus {
+            border-color: #3498db;
+            background: #fff;
         }
-        tbody tr:nth-child(even):hover {
-            background: #f0f0f0;
+        tr.filter-row input::placeholder {
+            color: #95a5a6;
+            font-style: italic;
         }
-        .status-alive { 
-            background: #d4edda; 
-            color: #155724; 
-            padding: 4px 8px; 
-            border-radius: 4px; 
-            font-size: 12px;
+        tbody tr:hover { background: #f0f7ff; }
+        tbody tr:nth-child(even) { background: #fafafa; }
+        tbody tr:nth-child(even):hover { background: #e8f0fe; }
+        .status-alive {
+            background: #d4edda; color: #155724;
+            padding: 2px 6px; border-radius: 3px;
+            font-size: 11px; font-weight: bold;
+        }
+        .status-notresponding {
+            background: #f8d7da; color: #721c24;
+            padding: 2px 6px; border-radius: 3px;
+            font-size: 11px; font-weight: bold;
+        }
+        .status-unknown {
+            background: #fff3cd; color: #856404;
+            padding: 2px 6px; border-radius: 3px;
+            font-size: 11px; font-weight: bold;
+        }
+        .anomaly-section {
+            margin: 12px 0 8px 0;
+            border: 2px solid #e67e22;
+            border-radius: 6px;
+            overflow: hidden;
+        }
+        .anomaly-header {
+            background: #e67e22;
+            color: white;
+            padding: 8px 12px;
             font-weight: bold;
+            font-size: 0.95em;
         }
-        .status-notresponding { 
-            background: #f8d7da; 
-            color: #721c24; 
-            padding: 4px 8px; 
-            border-radius: 4px; 
-            font-size: 12px;
-            font-weight: bold;
+        .anomaly-body {
+            padding: 8px 12px;
+            background: #fef9f3;
         }
-        .status-unknown { 
-            background: #fff3cd; 
-            color: #856404; 
-            padding: 4px 8px; 
-            border-radius: 4px; 
-            font-size: 12px;
-            font-weight: bold;
+        .anomaly-body table { margin: 0; }
+        .anomaly-body th {
+            background: #d35400;
+            font-size: 0.8em;
+            padding: 5px 8px;
+        }
+        .anomaly-body td {
+            padding: 5px 8px;
+            font-size: 0.85em;
+            border-bottom: 1px solid #f0e0d0;
         }
         .footer {
             text-align: center;
-            margin-top: 12px;
-            padding: 10px 4px;
+            margin-top: 8px;
+            padding: 10px;
             background: #34495e;
             color: white;
-            border-radius: 4px;
+            border-radius: 5px;
+            font-size: 0.8em;
         }
+        .footer p { margin: 2px 0; }
         @media (max-width: 768px) {
-            .stats { flex-direction: column; }
-            .stat-card { margin: 2px 0; }
-            .table-container { font-size: 12px; }
-            .table-body-box { max-height: 40vh; }
-            th, td { padding: 6px 2px; }
-            .header-table th:nth-child(1), .body-table td:nth-child(1) { width: 20%; }
-            .header-table th:nth-child(2), .body-table td:nth-child(2) { width: 15%; }
-            .header-table th:nth-child(3), .body-table td:nth-child(3) { width: 20%; }
-            .header-table th:nth-child(4), .body-table td:nth-child(4) { width: 20%; }
-            .header-table th:nth-child(5), .body-table td:nth-child(5) { width: 15%; }
-            .header-table th:nth-child(6), .body-table td:nth-child(6) { width: 10%; }
+            .stats { flex-direction: column; gap: 4px; }
+            th, td { padding: 4px 3px; font-size: 11px; }
+            .table-wrapper { max-height: 55vh; }
         }
-
-        /* Print styles: ensure the entire table is visible and not clipped */
         @media print {
-            body, .container {
-                background: white !important;
-                box-shadow: none !important;
-            }
-            .table-container, .table-body-box {
-                max-height: none !important;
-                overflow: visible !important;
-                box-shadow: none !important;
-            }
-            .table-header-box {
-                box-shadow: none !important;
-            }
-            .controls, .footer {
-                display: none !important;
-            }
-            .container {
-                margin: 0 !important;
-                padding: 0 !important;
-                width: 100% !important;
-                max-width: 100% !important;
-            }
-            table {
-                page-break-inside: auto;
-            }
-            tr {
-                page-break-inside: avoid;
-                page-break-after: auto;
-            }
+            body, .container { background: white !important; box-shadow: none !important; margin: 0 !important; padding: 0 !important; }
+            .table-wrapper { max-height: none !important; overflow: visible !important; box-shadow: none !important; border: none !important; }
+            .controls, .footer, .filter-row { display: none !important; }
+            .container { width: 100% !important; max-width: 100% !important; }
+            table { page-break-inside: auto; }
+            tr { page-break-inside: avoid; }
             thead { display: table-header-group; }
-            tfoot { display: table-footer-group; }
         }
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <h1>🔍 Enhanced Network Scan Report</h1>
-            <p>Comprehensive network analysis and security assessment</p>
+            <h1>Enhanced Network Scan Report</h1>
+            <p>Network analysis &mdash; $scanRange</p>
         </div>
-        
+
         <div class="stats">
             <div class="stat-card">
                 <div class="stat-number">$scanRange</div>
@@ -3188,40 +2701,46 @@ function Export-ScanResults {
                 <div class="stat-number">$totalOpenPorts</div>
                 <div class="stat-label">Open Ports</div>
             </div>
-            <div class="stat-card" style="background:$(if ($conflictCount -gt 0) { '#fadbd8' } else { '#d5f5e3' });">
-                <div class="stat-number" style="color:$(if ($conflictCount -gt 0) { '#c0392b' } else { '#1e8449' });">$conflictCount</div>
-                <div class="stat-label">IP Conflicts</div>
-            </div>
         </div>
-        
+
         <div class="controls">
-            <button class="control-btn" onclick="exportToCSV()">📄 Export to CSV</button>
-            <button class="control-btn" onclick="filterLiveHosts()">🔍 Show Live Hosts</button>
-            <button class="control-btn" onclick="showAllHosts()">📋 Show All Hosts</button>
-            <button class="control-btn" onclick="window.print()">🖨️ Print Report</button>
+            <button class="control-btn" onclick="exportToCSV()">Export CSV</button>
+            <button class="control-btn" onclick="filterLiveHosts()">Show Live Hosts</button>
+            <button class="control-btn" onclick="showAllHosts()">Show All Hosts</button>
+            <button class="control-btn" onclick="clearFilters()">Clear Filters</button>
+            <button class="control-btn" onclick="window.print()">Print Report</button>
         </div>
-        
-        <div class="table-container">
-            <!-- Table Header Box -->
-            <div class="table-header-box">
-                <table class="header-table">
-                    <thead>
-                        <tr>
-                            <th>IP Address</th>
-                            <th>MAC Address</th>
-                            <th>Status</th>
-                            <th>Open Ports</th>
-                            <th>Services</th>
-                            <th>Response Time</th>
-                        </tr>
-                    </thead>
-                </table>
-            </div>
-            
-            <!-- Table Body Box -->
-            <div class="table-body-box">
-                <table class="body-table" id="resultsTable">
-                    <tbody>
+
+$anomalyContent
+        <div class="table-wrapper">
+            <table id="resultsTable">
+                <thead>
+                    <tr>
+                        <th>Status</th>
+                        <th>IP Address</th>
+                        <th>Hostname</th>
+                        <th>MAC Address</th>
+                        <th>Open Ports</th>
+                        <th>Services</th>
+                        <th>Response Time</th>
+                        <th>Multiple IPs</th>
+                        <th>Duplicate IP</th>
+                        <th>Conflict Checked</th>
+                    </tr>
+                    <tr class="filter-row">
+                        <th><input type="text" data-col="0" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="1" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="2" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="3" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="4" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="5" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="6" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="7" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="8" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                        <th><input type="text" data-col="9" placeholder="Filter..." oninput="applyColumnFilters()"></th>
+                    </tr>
+                </thead>
+                <tbody>
 "@
 
         # Initialize StringBuilder for building the HTML content
@@ -3243,138 +2762,101 @@ function Export-ScanResults {
             }
             $statusClass = switch ($result.Status) {
                 'Alive' { 'status-alive' }
-                'NotResponding' { 'status-notresponding' }
+                'Not Responding' { 'status-notresponding' }
                 default { 'status-unknown' }
             }
-            $latency = if ($null -ne $result.ResponseTime -and $result.ResponseTime -gt 0) {
-                "$($result.ResponseTime) ms"
-            }
-            else {
-                ''
-            }
+            $latency = Format-Latency -Result $result
+            if ($latency -eq 'N/A') { $latency = '' }
             # Only add rows with a valid IP and at least one other non-empty field
             $hasData = $result.IPAddress -and (
                 $openPortsList -or $servicesList -or $latency -or $result.Status -or $result.MACAddress
             )
             if ($hasData) {
-                # Safely encode HTML entities to prevent issues
+                # Safely encode HTML entities to prevent XSS in the report
+                $safeStatus = [System.Web.HttpUtility]::HtmlEncode($(if ($result.Status) { $result.Status } else { 'Unknown' }))
                 $safeIPAddress = [System.Web.HttpUtility]::HtmlEncode($result.IPAddress)
-                $safeMAC = if ($result.MACAddress) { [System.Web.HttpUtility]::HtmlEncode($result.MACAddress) } else { 'N/A' }
-                $safeOpenPorts = if ($openPortsList) { [System.Web.HttpUtility]::HtmlEncode($openPortsList) } else { 'None' }
-                $safeServices = if ($servicesList) { [System.Web.HttpUtility]::HtmlEncode($servicesList) } else { 'None' }
-                $safeLatency = if ($latency) { [System.Web.HttpUtility]::HtmlEncode($latency) } else { 'N/A' }
-                $safeStatus = if ($result.Status) { [System.Web.HttpUtility]::HtmlEncode($result.Status) } else { 'Unknown' }
-                # Build table row using proper string concatenation
+                $safeHostname = [System.Web.HttpUtility]::HtmlEncode($(if ($result.Hostname) { $result.Hostname } else { 'N/A' }))
+                $safeMAC = [System.Web.HttpUtility]::HtmlEncode($(if ($result.ObservedMACs) { $result.ObservedMACs -join ', ' } elseif ($result.MACAddress) { $result.MACAddress } else { 'N/A' }))
+                $safeOpenPorts = [System.Web.HttpUtility]::HtmlEncode($(if ($openPortsList) { $openPortsList } else { 'None' }))
+                $safeServices = [System.Web.HttpUtility]::HtmlEncode($(if ($servicesList) { $servicesList } else { 'None' }))
+                $safeLatency = [System.Web.HttpUtility]::HtmlEncode($(if ($latency) { $latency } else { 'N/A' }))
+                # data-alive attribute used by filterLiveHosts JS
+                $isAliveAttr = if ($result.IsAlive) { 'true' } else { 'false' }
+                $safeMultipleIPs = [System.Web.HttpUtility]::HtmlEncode($(if ($result.MultipleIPs) { 'Yes' } else { 'No' }))
+                $safeDuplicateIP = [System.Web.HttpUtility]::HtmlEncode($(if ($result.DuplicateIP) { 'Yes' } else { 'No' }))
+                # Build table row
                 $tableRow = @"
-                        <tr>
-                            <td>$safeIPAddress</td>
-                            <td>$safeMAC</td>
+                        <tr data-alive="$isAliveAttr">
                             <td><span class="$statusClass">$safeStatus</span></td>
+                            <td>$safeIPAddress</td>
+                            <td>$safeHostname</td>
+                            <td>$safeMAC</td>
                             <td>$safeOpenPorts</td>
                             <td>$safeServices</td>
                             <td>$safeLatency</td>
+                            <td>$safeMultipleIPs</td>
+                            <td>$safeDuplicateIP</td>
+                            <td>$(if ($result.ConflictChecked) { 'Yes' } else { 'No' })</td>
                         </tr>
 "@
                 [void]$html.AppendLine($tableRow)
             }
         }
         
-        # Build conflicts section HTML - split by Type-A and Type-B
-        $typeAConflicts = @($Conflicts | Where-Object { $_.ConflictType -eq 'SameMAC_MultipleIPs' })
-        $typeBConflicts = @($Conflicts | Where-Object { $_.ConflictType -eq 'DuplicateIP_MultipleMACs' })
-        
-        if ($Conflicts -and $Conflicts.Count -gt 0) {
-            $conflictsSectionHTML = ''
-            
-            # Type A: Same MAC on multiple IPs
-            if ($typeAConflicts.Count -gt 0) {
-                $typeARows = ($typeAConflicts | ForEach-Object {
-                        $mac = [System.Web.HttpUtility]::HtmlEncode($_.MACAddress)
-                        $ips = [System.Web.HttpUtility]::HtmlEncode($_.ConflictingIPs -join ', ')
-                        $cnt = $_.IPCount
-                        "<tr><td style='padding:8px;border:1px solid #e74c3c;font-family:monospace;'>$mac</td><td style='padding:8px;border:1px solid #e74c3c;'>$ips</td><td style='padding:8px;border:1px solid #e74c3c;text-align:center;font-weight:bold;color:#c0392b;'>$cnt</td></tr>"
-                    }) -join "`n"
-                $conflictsSectionHTML += "<div style='margin:8px 0 14px 0;'><h4 style='color:#c0392b;margin:0 0 5px 0;'>&#8680; Type A &mdash; One MAC responding to multiple IPs ($($typeAConflicts.Count))</h4><p style='margin:0 0 6px 0;color:#666;font-size:13px;'>A single physical device is answering more than one IP address. Possible cause: duplicate static IP assignment or misconfigured network device.</p><table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#c0392b;color:white;'><th style='padding:8px;text-align:left;'>MAC Address</th><th style='padding:8px;text-align:left;'>Conflicting IPs</th><th style='padding:8px;text-align:center;width:80px;'>IP Count</th></tr></thead><tbody>$typeARows</tbody></table></div>"
-            }
-            
-            # Type B: Duplicate IP (multiple MACs observed on same IP address)
-            if ($typeBConflicts.Count -gt 0) {
-                $typeBRows = ($typeBConflicts | ForEach-Object {
-                        $ip = [System.Web.HttpUtility]::HtmlEncode($_.ConflictingIPs -join ', ')
-                        $macs = [System.Web.HttpUtility]::HtmlEncode($_.ObservedMACs -join ', ')
-                        $cnt = $_.ObservedMACs.Count
-                        "<tr><td style='padding:8px;border:1px solid #8e44ad;font-family:monospace;font-weight:bold;'>$ip</td><td style='padding:8px;border:1px solid #8e44ad;font-family:monospace;'>$macs</td><td style='padding:8px;border:1px solid #8e44ad;text-align:center;font-weight:bold;color:#8e44ad;'>$cnt</td></tr>"
-                    }) -join "`n"
-                $conflictsSectionHTML += "<div style='margin:8px 0;'><h4 style='color:#8e44ad;margin:0 0 5px 0;'>&#9888; Type B &mdash; Duplicate IP (multiple devices sharing one address) ($($typeBConflicts.Count))</h4><p style='margin:0 0 6px 0;color:#666;font-size:13px;'>One IP address was answered by more than one physical device (different MACs seen across repeated probes). Likely cause: two devices configured with the same static IP.</p><table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#8e44ad;color:white;'><th style='padding:8px;text-align:left;'>IP Address</th><th style='padding:8px;text-align:left;'>Observed MACs (all probes)</th><th style='padding:8px;text-align:center;width:80px;'>MAC Count</th></tr></thead><tbody>$typeBRows</tbody></table></div>"
-            }
-            
-            $conflictsSection = "<div style='margin:16px 6px;padding:14px;background:#fdfefe;border-left:5px solid #c0392b;border-radius:4px;border:1px solid #f5b7b1;'><h3 style='color:#c0392b;margin:0 0 10px 0;'>&#9888; IP Conflicts Detected &mdash; $($Conflicts.Count) total ($($typeAConflicts.Count) Type-A, $($typeBConflicts.Count) Type-B)</h3>$conflictsSectionHTML</div>"
-        }
-        else {
-            $conflictsSection = "<div style='margin:16px 6px;padding:12px;background:#d5f5e3;border-left:5px solid #27ae60;border-radius:4px;'><strong style='color:#1e8449;'>&#10003; No IP Conflicts Detected</strong> &mdash; No duplicate MACs and no duplicate IPs found across $MaxProbes probes per host.</div>"
-        }
-        
-        # Close HTML structure and add JavaScript functionality
         $htmlClosing = @"
-                    </tbody>
-                </table>
-            </div>
+                </tbody>
+            </table>
+        </div>
+
+        <div class="footer">
+            <p>Report generated on: $currentDate</p>
+            <p>Enhanced Network Scanner v2.3</p>
         </div>
     </div>
-    $conflictsSection
-    <div class="footer">
-        <p>Report generated on: $currentDate</p>
-        <p>Powered by Enhanced Network Scanner v2.0</p>
-    </div>
-</div>
-    <style>
-        @media print {
-            .table-body-box {
-                max-height: none !important;
-                overflow: visible !important;
-                box-shadow: none !important;
-                border: none !important;
-            }
-            .container {
-                box-shadow: none !important;
-                background: white !important;
-            }
-        }
-    </style>
 
     <script>
+        // Real-time case-insensitive per-column filtering
+        function applyColumnFilters() {
+            var inputs = document.querySelectorAll('.filter-row input');
+            var filters = [];
+            inputs.forEach(function(input) {
+                filters.push(input.value.toLowerCase());
+            });
+            var rows = document.querySelectorAll('#resultsTable tbody tr');
+            rows.forEach(function(row) {
+                var cells = row.querySelectorAll('td');
+                var visible = true;
+                for (var i = 0; i < filters.length; i++) {
+                    if (filters[i] && cells[i]) {
+                        var text = (cells[i].textContent || '').toLowerCase();
+                        if (text.indexOf(filters[i]) === -1) {
+                            visible = false;
+                            break;
+                        }
+                    }
+                }
+                row.style.display = visible ? '' : 'none';
+            });
+        }
+        function clearFilters() {
+            document.querySelectorAll('.filter-row input').forEach(function(input) { input.value = ''; });
+            document.querySelectorAll('#resultsTable tbody tr').forEach(function(row) { row.style.display = ''; });
+        }
         function exportToCSV() {
-            // Get header from header table
-            const headerTable = document.querySelector('.header-table');
-            const headerRow = headerTable.querySelector('thead tr');
-            const headerCells = headerRow.querySelectorAll('th');
-            
-            // Get body rows from body table
-            const bodyTable = document.getElementById('resultsTable');
-            const bodyRows = bodyTable.querySelectorAll('tbody tr');
-            
-            let csvContent = '';
-            
-            // Add header row
-            const headerData = Array.from(headerCells).map(cell => {
-                let text = cell.textContent || '';
-                return '"' + text.replace(/"/g, '""') + '"';
-            }).join(',');
+            var ths = document.querySelectorAll('#resultsTable thead tr:first-child th');
+            var rows = document.querySelectorAll('#resultsTable tbody tr');
+            var csvContent = '';
+            var headerData = Array.from(ths).map(function(cell) { return '"' + (cell.textContent || '').replace(/"/g, '""') + '"'; }).join(',');
             csvContent += headerData + '\n';
-            
-            // Add body rows
-            bodyRows.forEach(row => {
-                const cells = row.querySelectorAll('td');
-                const rowData = Array.from(cells).map(cell => {
-                    let text = cell.textContent || '';
-                    return '"' + text.replace(/"/g, '""') + '"';
-                }).join(',');
+            rows.forEach(function(row) {
+                if (row.style.display === 'none') return;
+                var cells = row.querySelectorAll('td');
+                var rowData = Array.from(cells).map(function(cell) { return '"' + (cell.textContent || '').replace(/"/g, '""') + '"'; }).join(',');
                 csvContent += rowData + '\n';
             });
-            
-            const blob = new Blob([csvContent], { type: 'text/csv' });
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
+            var blob = new Blob([csvContent], { type: 'text/csv' });
+            var url = window.URL.createObjectURL(blob);
+            var a = document.createElement('a');
             a.href = url;
             a.download = 'network_scan_' + new Date().toISOString().slice(0, 10) + '.csv';
             document.body.appendChild(a);
@@ -3382,36 +2864,15 @@ function Export-ScanResults {
             document.body.removeChild(a);
             window.URL.revokeObjectURL(url);
         }
-
         function filterLiveHosts() {
-            const bodyTable = document.getElementById('resultsTable');
-            const rows = bodyTable.querySelectorAll('tbody tr');
-            rows.forEach(row => {
-                const statusCell = row.querySelector('td:nth-child(3)');
-                const isAlive = statusCell && statusCell.textContent.includes('Alive');
-                row.style.display = isAlive ? '' : 'none';
+            clearFilters();
+            document.querySelectorAll('#resultsTable tbody tr').forEach(function(row) {
+                row.style.display = (row.getAttribute('data-alive') === 'true') ? '' : 'none';
             });
         }
-
         function showAllHosts() {
-            const bodyTable = document.getElementById('resultsTable');
-            const rows = bodyTable.querySelectorAll('tbody tr');
-            rows.forEach(row => {
-                row.style.display = '';
-            });
+            clearFilters();
         }
-
-        function toggleVulnDetails() {
-            const details = document.querySelectorAll('.vuln-details');
-            details.forEach(detail => {
-                detail.style.display = detail.style.display === 'none' ? 'block' : 'none';
-            });
-        }
-
-        // Initialize page
-        document.addEventListener('DOMContentLoaded', function() {
-            console.log('Enhanced Network Scanner Report loaded');
-        });
     </script>
 </body>
 </html>
@@ -3428,7 +2889,7 @@ function Export-ScanResults {
         # CSV export
         Write-Log "Exporting results to CSV: $csvFile" -Level ([LogLevel]::INFO)
         
-        $csvData = @()
+        $csvData = [System.Collections.Generic.List[PSObject]]::new()
         foreach ($result in $sortedResults) {
             $openPortsList = if ($result.OpenPorts) { $result.OpenPorts -join ', ' } else { 'None' }
             $servicesList = if ($result.Services) { 
@@ -3438,20 +2899,31 @@ function Export-ScanResults {
                 'None' 
             }
             
-            $csvData += [PSCustomObject]@{
-                IPAddress  = $result.IPAddress
-                MACAddress = if ($result.MACAddress) { $result.MACAddress } else { 'N/A' }
-                Status     = $result.Status
-                OpenPorts  = $openPortsList
-                Services   = $servicesList
-                Latency    = if ($null -ne $result.ResponseTime -and $result.ResponseTime -gt 0) { "$($result.ResponseTime) ms" } else { 'N/A' }
-            }
+            $csvData.Add([PSCustomObject]@{
+                    Status          = if ($result.Status) { $result.Status } else { 'Unknown' }
+                    IPAddress       = $result.IPAddress
+                    Hostname        = if ($result.Hostname) { $result.Hostname } else { 'N/A' }
+                    MACAddress      = if ($result.MACAddress) { $result.MACAddress } else { 'N/A' }
+                    AllMACs         = if ($result.ObservedMACs) { $result.ObservedMACs -join ', ' } else { 'N/A' }
+                    OpenPorts       = $openPortsList
+                    Services        = $servicesList
+                    Latency         = Format-Latency -Result $result
+                    MultipleIPs     = if ($result.MultipleIPs) { 'Yes' } else { 'No' }
+                    DuplicateIP     = if ($result.DuplicateIP) { 'Yes' } else { 'No' }
+                    ConflictChecked = if ($result.ConflictChecked) { 'Yes' } else { 'No' }
+                })
         }
         
         # Export to CSV
-        $csvData | Export-Csv -Path $csvFile -NoTypeInformation -Encoding UTF8
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $csvData | Export-Csv -Path $csvFile -Encoding UTF8   # type info is off by default in PS 6+
+        }
+        else {
+            $csvData | Export-Csv -Path $csvFile -NoTypeInformation -Encoding UTF8
+        }
         
         Write-Log "CSV export completed: $csvFile" -Level ([LogLevel]::INFO)
+        $Global:ScriptConfig.CsvFile = $csvFile
     }
     catch {
         Write-Log "Failed to export scan results: $($_.Exception.Message)" -Level ([LogLevel]::ERROR)
@@ -3481,9 +2953,14 @@ function Send-EmailNotification {
         [securestring]$SecurePassword,
         
         [Parameter()]
-        [string]$SMTPServer = "smtp.gmail.com"
+        [string]$SMTPServer = "smtp.gmail.com",
+
+        [Parameter()]
+        [string[]]$Attachments = @()
     )
     
+    $emailMessage = $null
+    $smtpClient = $null
     try {
         # Create the email message
         $emailMessage = New-Object System.Net.Mail.MailMessage
@@ -3492,6 +2969,11 @@ function Send-EmailNotification {
         $emailMessage.Subject = $Subject
         $emailMessage.Body = $Body
         $emailMessage.IsBodyHtml = $true
+        foreach ($file in $Attachments) {
+            if ($file -and (Test-Path -Path $file)) {
+                $emailMessage.Attachments.Add((New-Object System.Net.Mail.Attachment($file)))
+            }
+        }
         
         # SMTP client configuration
         $smtpClient = New-Object Net.Mail.SmtpClient($SMTPServer, 587)
@@ -3506,11 +2988,15 @@ function Send-EmailNotification {
     catch {
         Write-Log "Failed to send email notification: $($_.Exception.Message)" -Level ([LogLevel]::ERROR)
     }
+    finally {
+        if ($emailMessage) { $emailMessage.Dispose() }
+        if ($smtpClient) { $smtpClient.Dispose() }
+    }
 }
 
 #endregion
 
-#region 7. MAIN EXECUTION FLOW
+#region 6. MAIN EXECUTION FLOW
 
 function Initialize-ScanEnvironment {
     <#
@@ -3523,7 +3009,7 @@ function Initialize-ScanEnvironment {
     try {
         Write-Host "`n" -NoNewline
         Write-Host "================================================================================================" -ForegroundColor Cyan
-        Write-Host "                            Enhanced Network Scanner v2.0" -ForegroundColor White
+        Write-Host "                            Enhanced Network Scanner v2.3" -ForegroundColor White
         Write-Host "================================================================================================" -ForegroundColor Cyan
         Write-Host ""
         
@@ -3544,11 +3030,15 @@ function Initialize-ScanEnvironment {
                 Write-Log "Email notifications enabled but missing required parameters" -Level ([LogLevel]::ERROR)
                 throw "Email notifications require -EmailTo and -SMTPUsername parameters"
             }
+            # Ask for the password now so an unattended scan doesn't stall at the end
+            $script:SmtpPassword = Read-Host "Enter SMTP password for $SMTPUsername" -AsSecureString
         }
         
         # Log scan parameters
         Write-Log "=== Scan Configuration ===" -Level ([LogLevel]::INFO)
+        Write-Log "Network Name: $(if ("$NetworkName".Trim()) { $NetworkName } else { '(none)' })" -Level ([LogLevel]::INFO)
         Write-Log "Network Range: $script:NetworkRange" -Level ([LogLevel]::INFO)
+        Write-Log "Ports to scan: $($Ports -join ', ')" -Level ([LogLevel]::INFO)
         Write-Log "Timeout: $Timeout ms" -Level ([LogLevel]::INFO)
         Write-Log "Output Path: $OutputPath" -Level ([LogLevel]::INFO)
         Write-Log "Port Scanning: $script:EnablePortScanning" -Level ([LogLevel]::INFO)
@@ -3556,6 +3046,7 @@ function Initialize-ScanEnvironment {
         Write-Log "Discovery Method: $Discovery" -Level ([LogLevel]::INFO)
         Write-Log "Email Notifications: $EnableEmail" -Level ([LogLevel]::INFO)
         Write-Log "Memory Limit: $MemoryLimitMB MB" -Level ([LogLevel]::INFO)
+        Write-Log "Retries: $MaxRetries | Ports in parallel per host: $PortConcurrency | ARP rounds: $ArpRounds" -Level ([LogLevel]::INFO)
         
     }
     catch {
@@ -3575,65 +3066,40 @@ function Start-NetworkScan {
         Write-Log "Starting network scan for range: $script:NetworkRange" -Level ([LogLevel]::INFO)
         
         # Use pre-generated host list if available, otherwise generate new one
-        if ($Global:GeneratedHostList) {
-            $hostList = $Global:GeneratedHostList
+        if ($script:GeneratedHostList) {
+            $hostList = $script:GeneratedHostList
             Write-Log "Using pre-generated host list: $($hostList.Count) hosts" -Level ([LogLevel]::INFO)
         }
         else {
             $hostList = Get-NetworkHosts -NetworkRange $script:NetworkRange
         }
         
-        # Determine optimal thread count
+        # ARP conflict check, first pass
+        $arpSurvey = New-ArpSurvey -HostList $hostList -Rounds $ArpRounds
+        if (-not $arpSurvey.Active) {
+            Write-Log "Active ARP check not available: $($arpSurvey.Reason). IP conflicts cannot be detected reliably." -Level ([LogLevel]::WARNING)
+        }
+        Invoke-ArpSweep -Survey $arpSurvey -Label 'ARP check 1/2'
+        $Global:ScriptConfig.ConflictEvents = @(Get-WindowsIPConflictEvent -HostList $hostList)
+
+        # Determine thread count: auto-calculated (adaptive up to the system ceiling)
+        # or user-specified (used as a hard ceiling; adaptive logic may only lower it)
+        $threadCeiling = 0
         if (-not $MaxThreads) {
             Write-Log "Auto-calculating optimal thread count based on system resources..." -Level ([LogLevel]::INFO)
-            $MaxThreads = Get-OptimalThreadCount -DefaultThreads 500 -TotalTargets $hostList.Count
-            
-            # Dynamic validation based on system performance tier - get actual free memory
-            $currentFreeMemoryMBVal = try {
-                $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-                [math]::Round($os.FreePhysicalMemory / 1024)
-            }
-            catch { 0 }
-            $systemTier = Get-SystemPerformanceTier -LogicalProcessors ([int]$env:NUMBER_OF_PROCESSORS) -FreeMemoryMB $currentFreeMemoryMBVal
-            $minimumThreads = switch ($systemTier) {
-                "Ultra" { 500 }
-                "High" { 300 }
-                "Medium" { 200 }
-                "Low" { 100 }
-                "Minimal" { 50 }
-                default { 100 }
-            }
-            $maximumThreads = switch ($systemTier) {
-                "Ultra" { 5000 }
-                "High" { 3000 }
-                "Medium" { 2000 }
-                "Low" { 1000 }
-                "Minimal" { 500 }
-                default { 1000 }
-            }
-            
-            if ($MaxThreads -lt $minimumThreads) {
-                Write-Log "Calculated thread count too low ($MaxThreads), using minimum of $minimumThreads for $systemTier-tier system" -Level ([LogLevel]::WARNING)
-                $MaxThreads = $minimumThreads
-            }
-            elseif ($MaxThreads -gt $maximumThreads) {
-                Write-Log "Calculated thread count extremely high ($MaxThreads), capping at $maximumThreads for $systemTier-tier system stability" -Level ([LogLevel]::WARNING)
-                $MaxThreads = $maximumThreads
-            }
-            
-            Write-Log "Using optimized thread count: $MaxThreads (based on $($hostList.Count) targets, $systemTier-tier system)" -Level ([LogLevel]::INFO)
+            $MaxThreads = Get-OptimalThreadCount -TotalTargets $hostList.Count
         }
         else {
-            Write-Log "Using user-specified thread count: $MaxThreads" -Level ([LogLevel]::INFO)
+            Write-Log "Using user-specified thread count: $MaxThreads (adaptive logic will not exceed it)" -Level ([LogLevel]::INFO)
+            $threadCeiling = $MaxThreads
         }
         
         Write-Log "Using $MaxThreads threads for scanning $($hostList.Count) hosts" -Level ([LogLevel]::INFO)
         
         # Use adaptive scanning for better performance and resource utilization
         $discoveryMethod = [DiscoveryMethod]::$Discovery
-        # Always normalize $Ports to a valid array of hashtables for PortList
-        $NormalizedPortList = ConvertTo-PortList -PortList $Ports
-        $allResults = Start-AdaptiveNetworkScan -HostList $hostList -PortList $NormalizedPortList -InitialThreadCount $MaxThreads -TimeoutMs $Timeout -DiscoveryMethod $discoveryMethod -EnablePortScanning $script:EnablePortScanning -EnableServiceDetection $script:EnableServiceDetection -MaxProbes $MaxProbes
+        $allResults = Start-AdaptiveNetworkScan -HostList $hostList -PortList $Ports -InitialThreadCount $MaxThreads -TimeoutMs $Timeout -DiscoveryMethod $discoveryMethod -EnablePortScanning $script:EnablePortScanning -EnableServiceDetection $script:EnableServiceDetection -MaxRetries $MaxRetries -PortConcurrency $PortConcurrency -MaxThreadCeiling $threadCeiling -ArpSurvey $arpSurvey
+        $Global:ScriptConfig.ArpReason = $arpSurvey.Reason
         
         Write-Log "Network scan completed. Processing results..." -Level ([LogLevel]::INFO)
         
@@ -3656,34 +3122,41 @@ function Complete-ScanProcess {
     )
     
     try {
-        # Detect IP conflicts before generating the report
-        $ipConflicts = Find-IPConflicts -ScanResults $ScanResults
-        $Global:ScriptConfig.IPConflicts = @($ipConflicts | Where-Object { $_.ConflictType -eq 'SameMAC_MultipleIPs' }).Count
-        $Global:ScriptConfig.DuplicateIPConflicts = @($ipConflicts | Where-Object { $_.ConflictType -eq 'DuplicateIP_MultipleMACs' }).Count
-        
         # Generate and export reports
-        Export-ScanResults -Results $ScanResults -Conflicts $ipConflicts
+        Export-ScanResults -Results $ScanResults
         
+        # Detect network anomalies from scan results
+        $anomalySummary = Get-NetworkAnomalySummary -Results $ScanResults
+        $multiIPDevices = $anomalySummary.MultiIPDevices
+        $duplicateIPHosts = $anomalySummary.DuplicateIPHosts
+        $conflictEvents = @($Global:ScriptConfig.ConflictEvents)
+        $coverage = Get-ConflictCoverage -Results $ScanResults
+
         # Send email notification if enabled
         if ($EnableEmail -and $EmailTo -and $SMTPUsername) {
-            $securePassword = Read-Host "Enter SMTP password" -AsSecureString
-            
+            $safeScanRange = [System.Web.HttpUtility]::HtmlEncode($script:NetworkRange)
+            $safeReportFile = [System.Web.HttpUtility]::HtmlEncode($Global:ScriptConfig.ReportFile)
+            $emailConflicts = -join @($duplicateIPHosts | ForEach-Object { "<br>$($_.Key): $($_.Value -join ', ')" })
+            $emailMultiIP = -join @($multiIPDevices | ForEach-Object { "<br>$($_.Key): $($_.Value -join ', ')" })
             $emailSubject = "Network Scan Report - $script:NetworkRange"
             $emailBody = @"
 <html>
 <body>
 <h2>Network Scan Completed</h2>
-<p><strong>Scan Range:</strong> $script:NetworkRange</p>
+<p><strong>Scan Range:</strong> $safeScanRange</p>
 <p><strong>Total Hosts:</strong> $($Global:ScriptConfig.TotalHosts)</p>
 <p><strong>Live Hosts:</strong> $($Global:ScriptConfig.LiveHosts)</p>
 <p><strong>Open Ports Found:</strong> $($Global:ScriptConfig.TotalOpenPorts)</p>
-<p><strong>Report File:</strong> $($Global:ScriptConfig.ReportFile)</p>
-<p>Please open the attached HTML report for complete scan details including service information and banners.</p>
+<p><strong>IP Conflicts:</strong> $($duplicateIPHosts.Count)$emailConflicts</p>
+<p><strong>Devices with Multiple IPs:</strong> $($multiIPDevices.Count)$emailMultiIP</p>
+<p><strong>Conflict Check:</strong> $([System.Web.HttpUtility]::HtmlEncode($coverage.Text))</p>
+<p><strong>Report File:</strong> $safeReportFile</p>
+<p>The HTML report and CSV export are attached.</p>
 </body>
 </html>
 "@
             
-            Send-EmailNotification -ToEmail $EmailTo -Subject $emailSubject -Body $emailBody -Username $SMTPUsername -SecurePassword $securePassword -SMTPServer $SMTPServer
+            Send-EmailNotification -ToEmail $EmailTo -Subject $emailSubject -Body $emailBody -Username $SMTPUsername -SecurePassword $script:SmtpPassword -SMTPServer $SMTPServer -Attachments @($Global:ScriptConfig.ReportFile, $Global:ScriptConfig.CsvFile)
         }
         
         # Final summary
@@ -3698,12 +3171,63 @@ function Complete-ScanProcess {
         Write-Host "Hosts Scanned: $($Global:ScriptConfig.ScannedHosts) / $($Global:ScriptConfig.TotalHosts)" -ForegroundColor Yellow
         Write-Host "Live Hosts: $($Global:ScriptConfig.LiveHosts)" -ForegroundColor Yellow
         Write-Host "Open Ports: $($Global:ScriptConfig.TotalOpenPorts)" -ForegroundColor Yellow
-        $conflictColor = if (($Global:ScriptConfig.IPConflicts + $Global:ScriptConfig.DuplicateIPConflicts) -gt 0) { 'Red' } else { 'Green' }
-        Write-Host "IP Conflicts (Type-A): $($Global:ScriptConfig.IPConflicts)" -ForegroundColor $conflictColor
-        Write-Host "Duplicate IPs (Type-B): $($Global:ScriptConfig.DuplicateIPConflicts)" -ForegroundColor $conflictColor
+
+        # Report network anomalies to the console
+        Write-Host "Conflict Check: $($coverage.Text)" -ForegroundColor $(if ($coverage.Complete) { 'Yellow' } else { 'Red' })
+        if ($multiIPDevices.Count -gt 0 -or $duplicateIPHosts.Count -gt 0 -or $conflictEvents.Count -gt 0) {
+            Write-Host ""
+            Write-Host "================================================================================================" -ForegroundColor Red
+            Write-Host "                                  NETWORK ANOMALIES DETECTED" -ForegroundColor White
+            Write-Host "================================================================================================" -ForegroundColor Red
+
+            if ($multiIPDevices.Count -gt 0) {
+                Write-Host ""
+                Write-Host "  Devices with Multiple IP Addresses ($($multiIPDevices.Count) found):" -ForegroundColor Yellow
+                Write-Host "  (Same MAC address seen responding from more than one IP)" -ForegroundColor Gray
+                foreach ($entry in $multiIPDevices) {
+                    Write-Host "    MAC $($entry.Key)  ->  $($entry.Value -join ', ')" -ForegroundColor White
+                    Write-Log "ANOMALY [Multi-IP] MAC $($entry.Key) => $($entry.Value -join ', ')" -Level ([LogLevel]::WARNING)
+                }
+            }
+
+            if ($duplicateIPHosts.Count -gt 0) {
+                Write-Host ""
+                Write-Host "  IP Addresses with Multiple MAC Addresses ($($duplicateIPHosts.Count) found):" -ForegroundColor Yellow
+                Write-Host "  (Possible IP conflict, ARP spoofing, or NIC teaming)" -ForegroundColor Gray
+                foreach ($entry in $duplicateIPHosts) {
+                    Write-Host "    IP $($entry.Key)  ->  $($entry.Value -join ', ')" -ForegroundColor White
+                    Write-Log "ANOMALY [Duplicate-IP] IP $($entry.Key) => $($entry.Value -join ', ')" -Level ([LogLevel]::WARNING)
+                }
+            }
+
+            if ($conflictEvents.Count -gt 0) {
+                Write-Host ""
+                Write-Host "  Conflicts Windows logged for this PC in the last 7 days ($($conflictEvents.Count) found):" -ForegroundColor Yellow
+                Write-Host "  (May have happened on another network that uses the same range)" -ForegroundColor Gray
+                foreach ($entry in $conflictEvents) {
+                    $eventText = "$($entry.Time.ToString('yyyy-MM-dd HH:mm:ss')) IP $($entry.IPAddress) also used by $($entry.MACAddress)"
+                    Write-Host "    $eventText" -ForegroundColor White
+                    Write-Log "ANOMALY [Windows event] $eventText" -Level ([LogLevel]::WARNING)
+                }
+            }
+
+            Write-Host ""
+            Write-Host "  See the HTML report's 'Network Anomalies' section for full details." -ForegroundColor Cyan
+            Write-Host "================================================================================================" -ForegroundColor Red
+        }
+        elseif ($coverage.Complete) {
+            Write-Host "Network Anomalies: None detected" -ForegroundColor Green
+            Write-Log "No network anomalies (duplicate IPs or multi-IP devices) detected." -Level ([LogLevel]::INFO)
+        }
+        else {
+            Write-Host "Network Anomalies: None detected, but NOT every live host could be checked" -ForegroundColor Red
+            Write-Log "No network anomalies detected, but the check was incomplete." -Level ([LogLevel]::WARNING)
+        }
+
         Write-Host ""
         Write-Host "Report File:" -ForegroundColor Cyan
         Write-Host "  HTML: $($Global:ScriptConfig.ReportFile)" -ForegroundColor White
+        Write-Host "  CSV:  $($Global:ScriptConfig.CsvFile)" -ForegroundColor White
         Write-Host "  Log:  $($Global:ScriptConfig.LogFile)" -ForegroundColor White
         Write-Host "================================================================================================" -ForegroundColor Green
         
@@ -3712,9 +3236,12 @@ function Complete-ScanProcess {
         Write-Log "Hosts Scanned: $($Global:ScriptConfig.ScannedHosts)" -Level ([LogLevel]::INFO)
         Write-Log "Live Hosts: $($Global:ScriptConfig.LiveHosts)" -Level ([LogLevel]::INFO)
         Write-Log "Open Ports: $($Global:ScriptConfig.TotalOpenPorts)" -Level ([LogLevel]::INFO)
-        $conflictLogLevel = if (($Global:ScriptConfig.IPConflicts + $Global:ScriptConfig.DuplicateIPConflicts) -gt 0) { [LogLevel]::WARNING } else { [LogLevel]::INFO }
-        Write-Log "IP Conflicts Type-A (same MAC / multiple IPs): $($Global:ScriptConfig.IPConflicts)" -Level $conflictLogLevel
-        Write-Log "IP Conflicts Type-B (duplicate IP / multiple MACs): $($Global:ScriptConfig.DuplicateIPConflicts)" -Level $conflictLogLevel
+        Write-Log "Conflict Check: $($coverage.Text)" -Level ([LogLevel]::INFO)
+        if ($coverage.Unchecked.Count -gt 0) {
+            Write-Log "Not checked: $($coverage.Unchecked -join ', ')" -Level ([LogLevel]::WARNING)
+        }
+        Write-Log "Multi-IP Devices: $($multiIPDevices.Count)" -Level ([LogLevel]::INFO)
+        Write-Log "Duplicate IP Hosts: $($duplicateIPHosts.Count)" -Level ([LogLevel]::INFO)
         
     }
     catch {
@@ -3737,7 +3264,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($NetworkRange) -or $Interactive.IsPresent) {
         $hostList = Initialize-InteractiveSession
         # Store the generated host list for later use
-        $Global:GeneratedHostList = $hostList
+        $script:GeneratedHostList = $hostList
     }
     
     # Initialize environment
