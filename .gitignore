@@ -1,7 +1,7 @@
 # Network Scanner specific files
 *.log
 *.html
-NetworkScan_*
+*NetworkScan_*
 scan_results/
 output/
 temp/

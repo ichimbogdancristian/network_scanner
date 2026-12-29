@@ -160,6 +160,7 @@ flowchart TD
 | Parameter       | Type   | Description                                                 | Default                      |
 | --------------- | ------ | ----------------------------------------------------------- | ---------------------------- |
 | `NetworkRange`  | String | Network range in CIDR notation                              | Auto-detected                |
+| `NetworkName`   | String | Network name placed at the start of the output file names   | Asked at start               |
 | `Ports`         | Int[]  | Array of ports to scan                                      | 61 common ports (see below)  |
 | `OutputPath`    | String | Output directory for reports                                | Current directory            |
 | `MaxThreads`    | Int    | Concurrent host workers (hard ceiling when set)             | Auto (adaptive)              |
@@ -203,6 +204,8 @@ All probes are TCP connects, so UDP-only services (DHCP 67, TFTP 69, NTP 123, Ne
 | `Aggressive`       | ICMP → TCP probe → UDP DNS probe                                       |
 
 ## Output Files
+
+The script first asks for the network name and puts it at the start of each file name, e.g. `Office_NetworkScan_Report_YYYYMMDD_HHMMSS.html`. Leave it empty for no prefix, or pass `-NetworkName "Office"` to skip the question (recommended for unattended runs).
 
 | File                                      | Description                                                       |
 | ----------------------------------------- | ----------------------------------------------------------------- |

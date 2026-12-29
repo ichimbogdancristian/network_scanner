@@ -9,6 +9,10 @@
 .PARAMETER NetworkRange
     The network range to scan (e.g., "192.168.1.0/24")
     
+.PARAMETER NetworkName
+    Name of the network, placed at the start of the report, CSV and log file names.
+    The script asks for it first if it is not given; leave it empty for no prefix.
+
 .PARAMETER Ports
     Array of ports to scan (default: common ports)
     
@@ -115,6 +119,9 @@ param(
             return $true
         })]
     [string]$NetworkRange,
+
+    [Parameter(HelpMessage = "Network name placed at the start of the output file names")]
+    [string]$NetworkName,
     
     [Parameter(HelpMessage = "Array of ports to scan")]
     [ValidateRange(1, 65535)]
@@ -214,14 +221,25 @@ if ($MemoryLimitMB -le 0) {
     catch { }
 }
 
+# Ask for the network name before anything else, unless -NetworkName was given
+if (-not $PSBoundParameters.ContainsKey('NetworkName')) {
+    try { $NetworkName = Read-Host "Enter the name of the network you want to scan (leave empty for none)" }
+    catch { $NetworkName = '' }   # no console, e.g. a scheduled task
+}
+# Keep only characters that are safe in a file name ([ and ] act as wildcards in PowerShell paths)
+$safeNetworkName = "$NetworkName".Trim() -replace '[\x00-\x1f<>:"/\\|?*\[\]]', '_'
+if ($safeNetworkName.Length -gt 60) { $safeNetworkName = $safeNetworkName.Substring(0, 60) }
+$safeNetworkName = $safeNetworkName.Trim(' ', '.')
+$script:FilePrefix = if ($safeNetworkName) { "${safeNetworkName}_" } else { '' }
+
 # Single timestamp so log/report/CSV file names always match
 $script:RunStamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 
 # Global script variables
 $Global:ScriptConfig = @{
     StartTime                 = Get-Date
-    LogFile                   = Join-Path $OutputPath "NetworkScan_$($script:RunStamp).log"
-    ReportFile                = Join-Path $OutputPath "NetworkScan_Report_$($script:RunStamp).html"
+    LogFile                   = Join-Path $OutputPath "$($script:FilePrefix)NetworkScan_$($script:RunStamp).log"
+    ReportFile                = Join-Path $OutputPath "$($script:FilePrefix)NetworkScan_Report_$($script:RunStamp).html"
     TotalHosts                = 0
     ScannedHosts              = 0
     LiveHosts                 = 0
@@ -394,9 +412,9 @@ function Get-NetworkAnomalySummary {
         if ($result.ObservedMACs) {
             $normalizedMacs = @(
                 $result.ObservedMACs |
-                    ForEach-Object { ConvertTo-NormalizedMAC -MACAddress $_ } |
-                    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-                    Sort-Object -Unique
+                ForEach-Object { ConvertTo-NormalizedMAC -MACAddress $_ } |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                Sort-Object -Unique
             )
         }
         elseif ($result.MACAddress) {
@@ -1325,22 +1343,22 @@ function New-ArpSurvey {
     try {
         $candidates = @(
             Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
-                Where-Object { "$($_.AddressState)" -eq 'Preferred' -and $_.PrefixLength -ge 8 -and $_.PrefixLength -le 30 -and $_.IPAddress -notlike '127.*' } |
-                ForEach-Object {
-                    $adapter = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue
-                    $mac = if ($adapter -and $adapter.Status -eq 'Up') { ConvertTo-NormalizedMAC -MACAddress $adapter.MacAddress }
-                    if ($mac) {
-                        $size = [int64][math]::Pow(2, 32 - $_.PrefixLength)
-                        $number = ConvertTo-IPNumber $_.IPAddress
-                        $metric = (Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).InterfaceMetric
-                        [PSCustomObject]@{
-                            IP = $_.IPAddress; Prefix = $_.PrefixLength; Index = $_.InterfaceIndex; Metric = $metric
-                            Name = $adapter.Name; Guid = $adapter.InterfaceGuid; MAC = $mac
-                            First = $number - ($number % $size); Last = $number - ($number % $size) + $size - 1
-                            Targets = [System.Collections.Generic.List[string]]::new()
-                        }
+            Where-Object { "$($_.AddressState)" -eq 'Preferred' -and $_.PrefixLength -ge 8 -and $_.PrefixLength -le 30 -and $_.IPAddress -notlike '127.*' } |
+            ForEach-Object {
+                $adapter = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue
+                $mac = if ($adapter -and $adapter.Status -eq 'Up') { ConvertTo-NormalizedMAC -MACAddress $adapter.MacAddress }
+                if ($mac) {
+                    $size = [int64][math]::Pow(2, 32 - $_.PrefixLength)
+                    $number = ConvertTo-IPNumber $_.IPAddress
+                    $metric = (Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).InterfaceMetric
+                    [PSCustomObject]@{
+                        IP = $_.IPAddress; Prefix = $_.PrefixLength; Index = $_.InterfaceIndex; Metric = $metric
+                        Name = $adapter.Name; Guid = $adapter.InterfaceGuid; MAC = $mac
+                        First = $number - ($number % $size); Last = $number - ($number % $size) + $size - 1
+                        Targets = [System.Collections.Generic.List[string]]::new()
                     }
-                } | Sort-Object @{ Expression = 'Prefix'; Descending = $true }, Metric
+                }
+            } | Sort-Object @{ Expression = 'Prefix'; Descending = $true }, Metric
         )
 
         # Each target is checked through one adapter only, so two separate networks that use
@@ -1874,9 +1892,9 @@ function Start-AdaptiveNetworkScan {
                 param($IP, $IfIndex)
                 try {
                     Get-NetNeighbor -AddressFamily IPv4 -IPAddress $IP -InterfaceIndex $IfIndex -ErrorAction SilentlyContinue |
-                        Where-Object { $_.LinkLayerAddress -and "$($_.State)" -in @('Reachable', 'Stale', 'Delay', 'Probe', 'Permanent') } |
-                        ForEach-Object { ConvertTo-NormalizedMAC -MACAddress $_.LinkLayerAddress } |
-                        Select-Object -First 1
+                    Where-Object { $_.LinkLayerAddress -and "$($_.State)" -in @('Reachable', 'Stale', 'Delay', 'Probe', 'Permanent') } |
+                    ForEach-Object { ConvertTo-NormalizedMAC -MACAddress $_.LinkLayerAddress } |
+                    Select-Object -First 1
                 }
                 catch { }
             }
@@ -2194,7 +2212,8 @@ function Start-AdaptiveNetworkScan {
                     $remainingHosts = $HostList.Count - $completedJobs
                     $rate = $completedJobs / $elapsedSec   # hosts/sec
                     "$([math]::Round($remainingHosts / $rate / 60, 1))min"
-                } else { '?' }
+                }
+                else { '?' }
                 Write-Log "Progress: $completedJobs/$($HostList.Count) hosts ($pct%) | Active jobs: $($allJobs.Count) | Threads: $currentThreads | ETA: $etaStr" -Level ([LogLevel]::INFO)
                 $lastProgressReport = $now
             }
@@ -2227,10 +2246,10 @@ function Start-AdaptiveNetworkScan {
                 catch {
                     Write-Log "Retry also failed for $($rJob.HostIP): $($_.Exception.Message)" -Level ([LogLevel]::WARNING)
                     $allResults.Add(@{
-                        IPAddress = $rJob.HostIP; Hostname = $null; MACAddress = $null
-                        IsAlive = $false; Status = "JobError"; Errors = @($_.Exception.Message)
-                        OpenPorts = @(); Services = @(); ScanTime = 0
-                    })
+                            IPAddress = $rJob.HostIP; Hostname = $null; MACAddress = $null
+                            IsAlive = $false; Status = "JobError"; Errors = @($_.Exception.Message)
+                            OpenPorts = @(); Services = @(); ScanTime = 0
+                        })
                 }
                 finally { try { $rJob.PS.Dispose() } catch {} }
             }
@@ -2269,9 +2288,9 @@ function Start-AdaptiveNetworkScan {
                 if ($r.ObservedMACs) {
                     $observedMacs = @(
                         $r.ObservedMACs |
-                            ForEach-Object { ConvertTo-NormalizedMAC -MACAddress $_ } |
-                            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-                            Sort-Object -Unique
+                        ForEach-Object { ConvertTo-NormalizedMAC -MACAddress $_ } |
+                        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                        Sort-Object -Unique
                     )
                 }
                 elseif ($r.MACAddress) {
@@ -2881,16 +2900,16 @@ $anomalyContent
             }
             
             $csvData.Add([PSCustomObject]@{
-                    Status       = if ($result.Status) { $result.Status } else { 'Unknown' }
-                    IPAddress    = $result.IPAddress
-                    Hostname     = if ($result.Hostname) { $result.Hostname } else { 'N/A' }
-                    MACAddress   = if ($result.MACAddress) { $result.MACAddress } else { 'N/A' }
-                    AllMACs      = if ($result.ObservedMACs) { $result.ObservedMACs -join ', ' } else { 'N/A' }
-                    OpenPorts    = $openPortsList
-                    Services     = $servicesList
-                    Latency      = Format-Latency -Result $result
-                    MultipleIPs  = if ($result.MultipleIPs) { 'Yes' } else { 'No' }
-                    DuplicateIP  = if ($result.DuplicateIP) { 'Yes' } else { 'No' }
+                    Status          = if ($result.Status) { $result.Status } else { 'Unknown' }
+                    IPAddress       = $result.IPAddress
+                    Hostname        = if ($result.Hostname) { $result.Hostname } else { 'N/A' }
+                    MACAddress      = if ($result.MACAddress) { $result.MACAddress } else { 'N/A' }
+                    AllMACs         = if ($result.ObservedMACs) { $result.ObservedMACs -join ', ' } else { 'N/A' }
+                    OpenPorts       = $openPortsList
+                    Services        = $servicesList
+                    Latency         = Format-Latency -Result $result
+                    MultipleIPs     = if ($result.MultipleIPs) { 'Yes' } else { 'No' }
+                    DuplicateIP     = if ($result.DuplicateIP) { 'Yes' } else { 'No' }
                     ConflictChecked = if ($result.ConflictChecked) { 'Yes' } else { 'No' }
                 })
         }
@@ -3017,6 +3036,7 @@ function Initialize-ScanEnvironment {
         
         # Log scan parameters
         Write-Log "=== Scan Configuration ===" -Level ([LogLevel]::INFO)
+        Write-Log "Network Name: $(if ("$NetworkName".Trim()) { $NetworkName } else { '(none)' })" -Level ([LogLevel]::INFO)
         Write-Log "Network Range: $script:NetworkRange" -Level ([LogLevel]::INFO)
         Write-Log "Ports to scan: $($Ports -join ', ')" -Level ([LogLevel]::INFO)
         Write-Log "Timeout: $Timeout ms" -Level ([LogLevel]::INFO)
