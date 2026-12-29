@@ -1,4 +1,4 @@
-# Enhanced Network Scanner v2.1
+# Enhanced Network Scanner v2.3
 
 A comprehensive PowerShell-based network scanning tool with intelligent resource management, hostname resolution, network anomaly detection, banner grabbing, and detailed reporting capabilities.
 
@@ -6,18 +6,18 @@ A comprehensive PowerShell-based network scanning tool with intelligent resource
 
 ### 🔍 **Advanced Network Discovery**
 
-- **ICMP Primary Discovery**: Up to 3 retries per host with early exit on hard failures (unreachable/network unreachable)
-- **Automatic Fallback Chain**: Fallback behavior is controlled by the `-Discovery` parameter — `Both` (default) adds a TCP probe fallback on 10 common ports; `Aggressive` also adds a UDP DNS probe as last resort
-- **ARP-Assisted Discovery**: ARP table lookup for hosts on the local subnet
+- **ICMP Primary Discovery**: Up to `-MaxRetries` (default 3) attempts per host with early exit on hard failures (unreachable/network unreachable)
+- **Automatic Fallback Chain**: Fallback behavior is controlled by the `-Discovery` parameter — `Both` (default) adds a parallel TCP probe on 10 common ports (an open **or refused** port proves the host is up); `Aggressive` also adds a UDP DNS probe as last resort
+- **ARP-Assisted Discovery**: On directly connected ranges, a device that answers ARP counts as live even if its firewall drops ping and TCP (needs [Npcap](https://npcap.com))
 - **Auto-Detection**: Automatically detects the local network range from the active adapter
-- **Flexible Range Support**: Supports CIDR notation (e.g. `192.168.1.0/24`, `10.0.0.0/16`)
+- **Flexible Range Support**: Supports CIDR notation (e.g. `192.168.1.0/24`, `10.0.0.0/16`); a non-aligned address such as `192.168.1.50/24` is aligned to its network (`192.168.1.0/24`)
 
 ### 🚀 **High-Performance Scanning**
 
-- **Intelligent Threading**: Auto-calculates optimal thread count based on CPU cores and available memory (5 system tiers: Minimal → Ultra)
-- **Batched Job Submission**: Active runspace jobs capped at `min(threadCount, 1000)` — prevents OOM on large ranges like `/16`
-- **Memory Monitoring**: Background timer checks process working set every 5 seconds; triggers forced GC when the configured limit is exceeded
-- **3-Retry Port Scanning**: Each port retried up to 3 times with 80 ms delay between attempts before being marked closed
+- **Adaptive Threading**: Starts at 16 workers per logical CPU (capped by target count and memory) and re-checks CPU, free RAM and scanner memory every 20 s, growing or shrinking concurrency up to a computed ceiling
+- **Batched Job Submission**: Only the current worker count of runspace jobs is active at a time — prevents OOM on large ranges like `/16`
+- **Memory Monitoring**: Background timer checks process working set every 5 seconds, forces GC above the limit, and logs the peak at the end of the scan
+- **Parallel Port Scanning**: `-PortConcurrency` (default 16) ports are probed at once per host; only ports that **timed out** are retried — refused ports are final
 
 ### 🖥️ **Hostname Resolution**
 
@@ -27,28 +27,32 @@ A comprehensive PowerShell-based network scanning tool with intelligent resource
 
 ### 🔍 **Network Anomaly Detection**
 
-- **Multiple IPs per Device**: Detects when the same MAC address appears on multiple IP addresses (e.g. multi-homed hosts, VM migrations)
-- **Multiple MACs per IP**: Detects when multiple MAC addresses are observed for the same IP across neighbor/ARP cache lookups (e.g. IP conflicts, ARP spoofing, load balancers)
-- **Automatic Flagging**: Anomalous entries are tracked via `MultipleIPs` / `DuplicateMAC` fields in the CSV export and hidden columns in the HTML report
+- **Multiple IPs per Device**: Detects when the same MAC address appears on multiple IP addresses, including the scanning PC itself. Routers, failover pairs and VM hosts can do this legitimately
+- **IP Conflicts (multiple MACs per IP)**: Sends several ARP requests to every address through Npcap, before and after the scan, and records *every* reply. The Windows neighbor cache keeps one MAC per IP, so it is only used as a fallback to show a MAC, never as proof that there is no conflict
+- **Windows Conflict Events**: Lists conflicts Windows logged for this PC (Tcpip events 4198/4199, last 7 days) in the scanned range. They may come from another network that uses the same range
+- **Coverage**: Reports how many live hosts were really checked, and warns instead of showing a clean result when some were not
+- **Automatic Flagging**: `AllMACs`, `MultipleIPs`, `DuplicateIP` and `ConflictChecked` in the CSV and HTML reports
+
+**Limits:** ARP does not cross routers, so run the scan from inside each subnet. Both devices must be online during the scan. Proxy ARP, load balancers and hosts with two network cards on the same subnet can look like conflicts.
 
 ### � **Service & Banner Detection**
 
 - **Real Banner Grabbing**: TCP connect + stream read; sends an HTTP GET probe on ports 80/8080; extracts version numbers and refines service names from banner content; skips TLS ports (443, 8443, 636, 993, 995)
-- **Expanded Port Coverage**: 55+ ports across file transfer, email, web, DNS/DHCP/NTP, Windows/SMB/RPC, remote access, databases, containers, message brokers, monitoring, VPN, NFS, and proxy categories
+- **Expanded Port Coverage**: 61 ports across file transfer, email, web, DNS, Windows/SMB/RPC, remote access, databases, containers, message brokers, monitoring, VPN, NFS, and proxy categories
 
 ### 📊 **Professional Reporting**
 
-- **HTML Report**: 7-column visible table — Status, IP Address, Hostname, MAC Address, Open Ports, Services, Response Time — plus two hidden columns (Multiple IPs, Duplicate MAC) included in browser CSV export and a dedicated anomaly section for multi-IP and duplicate-IP findings
+- **HTML Report**: 10-column table — Status, IP Address, Hostname, MAC Address (all observed), Open Ports, Services, Response Time, Multiple IPs, Duplicate IP, Conflict Checked — with the conflict check result and anomaly section above it
 - **Live Host Filter**: "Show Live Hosts" button hides dead hosts using a `data-alive` attribute on each row
-- **CSV Export**: PowerShell-written `.csv` includes Status, IPAddress, Hostname, MACAddress, OpenPorts, Services, Latency, MultipleIPs, DuplicateMAC; browser "Export CSV" button exports the same schema from visible rows
+- **CSV Export**: PowerShell-written `.csv` includes Status, IPAddress, Hostname, MACAddress, AllMACs, OpenPorts, Services, Latency, MultipleIPs, DuplicateIP, ConflictChecked; browser "Export CSV" button exports the visible rows of the HTML table
 - **Real-time Logging**: Timestamped log file with INFO / WARNING / ERROR / DEBUG levels
-- **Email Notifications**: Optional SMTP alerts on scan completion
+- **Email Notifications**: Optional SMTP message on scan completion, including conflicts and multi-IP devices
 
 ### 🎛️ **User-Friendly Interface**
 
 - **Interactive Mode**: Guided setup that auto-detects network range and prompts for port scanning and service detection options
 - **Command-Line Interface**: Fully scriptable with all options exposed as parameters
-- **Progress Tracking**: Real-time console output with per-host status
+- **Progress Tracking**: Console progress with ETA every 30 seconds
 - **Flexible Configuration**: Timeout, thread count, memory limit, output path, and discovery method all configurable
 
 ## Core Infrastructure Map (Region 2)
@@ -121,6 +125,7 @@ flowchart TD
 - **PowerShell**: Version 5.1 or higher
 - **Operating System**: Windows 10/11, Windows Server 2016+
 - **Network Access**: Appropriate permissions for network scanning
+- **Npcap**: Required for IP conflict detection; without it the scan still runs but warns that conflicts were not checked
 - **Memory**: Minimum 4GB RAM recommended for large scans
 
 ## Quick Start
@@ -147,7 +152,7 @@ flowchart TD
 .\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.0.0/24" -Discovery "Aggressive"
 
 # Conservative scan on a low-resource machine
-.\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -MaxThreads 50 -MemoryLimitMB 128
+.\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -MaxThreads 50 -MemoryLimitMB 512
 ```
 
 ## Parameters
@@ -155,12 +160,15 @@ flowchart TD
 | Parameter       | Type   | Description                                                 | Default                      |
 | --------------- | ------ | ----------------------------------------------------------- | ---------------------------- |
 | `NetworkRange`  | String | Network range in CIDR notation                              | Auto-detected                |
-| `Ports`         | Int[]  | Array of ports to scan                                      | 55+ common ports (see below) |
+| `Ports`         | Int[]  | Array of ports to scan                                      | 61 common ports (see below)  |
 | `OutputPath`    | String | Output directory for reports                                | Current directory            |
-| `MaxThreads`    | Int    | Maximum concurrent threads                                  | Auto-calculated              |
+| `MaxThreads`    | Int    | Concurrent host workers (hard ceiling when set)             | Auto (adaptive)              |
 | `Timeout`       | Int    | Network timeout in milliseconds                             | 2000                         |
 | `Discovery`     | String | Host discovery method (`ICMP`, `TCP`, `Both`, `Aggressive`) | `Both`                       |
-| `MemoryLimitMB` | Int    | MB threshold before forcing garbage collection              | 1024                         |
+| `MemoryLimitMB` | Int    | Scanner memory budget in MB (0 = 25% of physical RAM)       | 0 (auto)                     |
+| `PortConcurrency` | Int  | Ports probed in parallel per host (1-64)                    | 16                           |
+| `MaxRetries`    | Int    | Attempts per ICMP probe / timed-out port (1-20)             | 3                            |
+| `ArpRounds`     | Int    | ARP requests per address, before and after the scan (0 = off, max 20) | 3                  |
 | `VerboseOutput` | Switch | Enable detailed DEBUG-level logging                         | False                        |
 | `Interactive`   | Switch | Enable interactive guided setup                             | False                        |
 | `EnableEmail`   | Switch | Send email notification on completion                       | False                        |
@@ -168,27 +176,29 @@ flowchart TD
 | `SMTPServer`    | String | SMTP server hostname                                        | `smtp.gmail.com`             |
 | `SMTPUsername`  | String | SMTP authentication username                                | —                            |
 
-## Default Port List (55+ ports)
+## Default Port List (61 TCP ports)
 
 | Category              | Ports                                                                                                                         |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| File Transfer         | 21 (FTP), 22 (SSH/SFTP), 69 (TFTP)                                                                                            |
+| File Transfer         | 21 (FTP), 22 (SSH/SFTP)                                                                                                       |
 | Email                 | 25 (SMTP), 110 (POP3), 143 (IMAP), 465 (SMTPS), 587 (Submission), 993 (IMAPS), 995 (POP3S)                                    |
 | Web                   | 80 (HTTP), 443 (HTTPS), 8080, 8443, 8888, 9090                                                                                |
-| DNS / DHCP / NTP      | 53, 67, 123                                                                                                                   |
-| Windows / SMB / LDAP  | 135 (RPC), 137 (NetBIOS-NS), 139 (NetBIOS), 389 (LDAP), 445 (SMB), 636 (LDAPS)                                                |
+| DNS (TCP)             | 53                                                                                                                            |
+| Windows / SMB / LDAP  | 135 (RPC), 139 (NetBIOS), 389 (LDAP), 445 (SMB), 636 (LDAPS)                                                |
 | Remote Access         | 23 (Telnet), 3389 (RDP), 5900/5800 (VNC), 5985/5986 (WinRM)                                                                   |
 | Databases             | 1433 (SQL Server), 1521 (Oracle), 3306 (MySQL), 5432 (PostgreSQL), 6379 (Redis), 27017 (MongoDB)                              |
-| Monitoring / Infra    | 161/162 (SNMP), 500 (IPSec), 1723 (PPTP), 2049 (NFS), 3128 (Proxy), 6443 (K8s API), 9200/9300 (Elasticsearch), 10000 (Webmin) |
+| Monitoring / Infra    | 1723 (PPTP), 2049 (NFS), 3128 (Proxy), 6443 (K8s API), 9200/9300 (Elasticsearch), 10000 (Webmin) |
 | App Servers / Brokers | 4848 (GlassFish), 7001 (WebLogic), 8161 (ActiveMQ Web), 9418 (Git), 11211 (Memcached), 15672 (RabbitMQ), 61616 (ActiveMQ)     |
-| Misc                  | 3000, 4444, 5000, 5001, 6000, 8000, 8008, 8009, 8180, 9000, 9999                                                              |
+| Misc                  | 3000, 4444, 5000, 5001, 6000, 8000, 8008, 8009, 8180, 9000, 9100 (Printer), 9101 (Bacula), 9999, 37777 (Dahua DVR/NVR)                                                              |
+
+All probes are TCP connects, so UDP-only services (DHCP 67, TFTP 69, NTP 123, NetBIOS-NS 137, SNMP 161/162, IKE 500) are not in the default list — a TCP connect to them never succeeds.
 
 ## Discovery Methods
 
 | Method             | Behavior                                                               |
 | ------------------ | ---------------------------------------------------------------------- |
 | `ICMP`             | Ping only — fast, but blocked by many firewalls                        |
-| `TCP`              | TCP connect to 10 common probe ports with up to 3 retries each         |
+| `TCP`              | Parallel TCP connect to 10 common probe ports (open or refused = up)   |
 | `Both` _(default)_ | ICMP first; if no response, falls back to TCP probe on 10 common ports |
 | `Aggressive`       | ICMP → TCP probe → UDP DNS probe                                       |
 
@@ -197,6 +207,7 @@ flowchart TD
 | File                                      | Description                                                       |
 | ----------------------------------------- | ----------------------------------------------------------------- |
 | `NetworkScan_Report_YYYYMMDD_HHMMSS.html` | Full interactive HTML report with live-host filter and CSV export |
+| `NetworkScan_Report_YYYYMMDD_HHMMSS.csv`  | CSV export of every scanned host                                  |
 | `NetworkScan_YYYYMMDD_HHMMSS.log`         | Timestamped log file (INFO/WARNING/ERROR/DEBUG)                   |
 
 The HTML report's built-in **Export to CSV** button exports only the currently visible rows (respects the live-host filter).
@@ -205,19 +216,19 @@ The HTML report's built-in **Export to CSV** button exports only the currently v
 
 The scanner automatically optimizes performance based on:
 
-- **CPU Cores**: Scales thread count with available logical processors across 5 tiers (Minimal / Low / Medium / High / Ultra)
-- **Available Memory**: Prevents memory exhaustion; uses ~70% of free RAM to calculate the memory-based thread ceiling
-- **Target Count**: Applies a target-ratio scaling factor (30–60%) to avoid over-threading small scans
-- **Batching**: At most `min(threadCount, 1000)` runspace jobs are active at a time, preventing OOM on `/16`+ ranges
+- **Starting workers**: `min(16 × logical CPUs, ceiling, target count)` — scanning is network-I/O bound, so workers mostly wait on sockets
+- **Ceiling**: `min(128 × logical CPUs, min(50% of free RAM, 80% of MemoryLimitMB) / 3 MB, 2000)` (a runspace measured ~1.3 MB; 3 MB leaves margin)
+- **Adaptive loop** (30 s warm-up, then every 20 s): −15% when CPU > 90%, free RAM < 10% or scanner memory > 90% of the limit; +10% when CPU < 70%, free RAM > 20% and scanner memory < 70% of the limit
+- **Batching**: Only the current worker count of runspace jobs is active at a time, preventing OOM on `/16`+ ranges
 
 ### Manual Tuning
 
 ```powershell
 # High-performance system — large range
-.\Enhanced_Network_Scanner.ps1 -NetworkRange "10.0.0.0/8" -MaxThreads 1000 -MemoryLimitMB 1024
+.\Enhanced_Network_Scanner.ps1 -NetworkRange "10.0.0.0/8" -MaxThreads 1500 -MemoryLimitMB 8192 -PortConcurrency 32
 
 # Resource-constrained system
-.\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -MaxThreads 50 -MemoryLimitMB 128
+.\Enhanced_Network_Scanner.ps1 -NetworkRange "192.168.1.0/24" -MaxThreads 50 -MemoryLimitMB 512 -PortConcurrency 4
 ```
 
 ## Security Considerations
@@ -272,6 +283,40 @@ We welcome contributions! Please feel free to submit issues, feature requests, o
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
 ## Changelog
+
+### Version 2.3 (December 2026)
+
+- ✨ **New**: Active ARP conflict check through Npcap (`-ArpRounds`), conflict-check coverage, Windows conflict events, `AllMACs` and `ConflictChecked` columns, anomalies in the email
+- 🐛 **Bug Fixes**:
+  - IP conflicts were almost never detected, because only the one-MAC-per-IP neighbor cache was read
+  - Firewalled devices that only answer ARP were reported as not responding
+  - "None detected" was shown even when live hosts had no MAC to check
+  - The scanning PC had no MAC address in its own report
+  - MAC lookups could mix adapters connected to different networks
+  - Live host count was wrong with exactly one live host
+  - Hosts whose scan failed were never retried
+  - Range auto-detection now prefers the adapter with the default route
+- ⚡ **Performance**: No more `arp -a` process per host; starting threads reduced from 64 to 16 per logical CPU; unanswered local addresses are probed once
+
+### Version 2.2 (December 2026)
+
+- 🐛 **Bug Fixes**:
+  - False network anomalies: all-zero/broadcast MACs from stale neighbor entries are no longer treated as devices (caused every "Duplicate-IP" warning and a bogus Multi-IP group)
+  - Resource monitor never ran (`$script:` state is invisible inside `Register-ObjectEvent` actions, and it read a non-existent `TotalPhysicalMemory` property); replaced with a synchronous check in the scan loop
+  - Non-aligned ranges (e.g. `192.168.1.50/24`) scanned the wrong addresses; the network address is now masked
+  - `Not Responding` hosts got the "unknown" badge in the HTML report (class lookup used `NotResponding`)
+  - Banner refinement fell through `switch -Regex`, so OpenSSH was always reported as plain "SSH"; HTTP status lines no longer produce a bogus "1.1" version
+  - TCP discovery treated "connection refused" as no answer, missing live hosts and wasting retries
+  - Latency showed `N/A` for TCP-discovered hosts and sub-millisecond ICMP replies (now real connect time / `<1 ms`)
+  - Thread calculation was silently overridden by a hard 200 minimum; one calculation now decides
+  - Email said the report was attached but attached nothing; the SMTP password is now asked for before the scan, not after it
+  - Log lines written during interactive setup were overwritten when logging initialised
+  - `Get-WmiObject` fallback (removed in PowerShell 6+) is skipped when unavailable
+- ⚡ **Performance**: Ports are probed in parallel and only timed-out ports are retried — a firewalled host previously took up to ~7 minutes (68 ports × 3 × 2 s)
+- 🔧 **Changes**:
+  - CSV/HTML column `DuplicateMAC` renamed to `DuplicateIP` (it flags an IP answered by several MACs)
+  - New `-PortConcurrency` parameter; `-MemoryLimitMB` now defaults to 25% of physical RAM
+  - UDP-only ports removed from the default TCP port list
 
 ### Version 2.1 (April 2026)
 
